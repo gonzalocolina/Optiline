@@ -1,10 +1,10 @@
-//! Dual-perspective net. Layer widths started as Stockfish 18 *small*
-//! (phones / WASM): L1=128, L2=16, L3=32, 8 material buckets.
-//! Stockfish 19 retired that secondary net (SFNNv16 is a single L1=1024,
-//! L2=32, L3=32). Keep this 128-wide graph so gen0.bin / NSCEPER1 stay valid;
-//! do not grow to SF19's big net until a 128-wide net wins.
-//! SF18 small was (22528, 128, 15, 32, 1); we use 16 not 15 so L2 is SIMD.
-//! Copy to third_party/bullet/examples/nsce.rs via tools/setup_bullet.sh.
+//! Dual-perspective net shaped like Stockfish 19's MLP, not a clone of SFNNv16.
+//!
+//! SFNNv16 is L1=1024 / L2=32 / L3=32, HalfKA-hm, PP_3Wide, GPL weights. This
+//! graph keeps Chess768 (so gen0.bin stays valid) and L1=512 (GTX 1650; do not
+//! clone the 1024-wide FT). L2=32 L3=32 with pair activations (CReLU ∥ SCReLU)
+//! and skip = CReLU of the last two L2 neurons — the SF19 MLP ideas.
+//! Copy to third_party/bullet/examples/nsce.rs via train/run_bullet.sh.
 
 use bullet_lib::{
     game::{inputs::Chess768, outputs::MaterialCount},
@@ -51,9 +51,10 @@ fn latest_checkpoint(dir: &Path) -> Option<(usize, PathBuf)> {
 }
 
 fn main() {
-    // Historical SF18-small widths (128, 15, 32, 1). SF19 no longer ships this.
-    let l1 = 128;
-    let l2 = 16;
+    // SF19-shaped MLP: 512/32/32, not SF18-small 128/16/32 (collapsed) and not
+    // SFNNv16 L1=1024. Pairwise CReLU at the FT; pair acts at L2 and L3; skip.
+    let l1 = 512;
+    let l2 = 32;
     let l3 = 32;
     let dataset_path = std::env::var("NSCE_DATASET")
         .unwrap_or_else(|_| "../../train/data/gen0.bin".to_string());
@@ -65,10 +66,9 @@ fn main() {
     let superbatches = env_usize("NSCE_SUPERBATCHES", if smoke { 1 } else { 320 });
     let loader_threads = env_usize("NSCE_THREADS", if smoke { 2 } else { 8 });
     let batch_queue_size = env_usize("NSCE_QUEUE", if smoke { 2 } else { 64 });
-    // Result-weight 0: the 768 mix that won used rw0. λ=0.75 on this 5000-node
-    // self-play file collapsed to per-bucket constants (gen0 −475 Elo).
     let wdl_proportion = env_f32("NSCE_WDL", 0.0);
     println!("wdl_proportion={wdl_proportion}");
+    println!("graph=mlp hidden={l1} l2={l2} l3={l3} pair_act=1 skip=crelu clip=0");
     const NUM_OUTPUT_BUCKETS: usize = 8;
 
     let mut trainer = ValueTrainerBuilder::default()
@@ -88,26 +88,33 @@ fn main() {
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-            // Graph from bullet progression/4_multi_layer.rs, Chess768, no king buckets.
-            // Pairwise CReLU compresses each 128-d acc to 64, concat → 128 into L2.
             let l0 = builder.new_affine("l0", 768, l1);
+            // Pair act concat(CReLU, SCReLU) doubles L2/L3 into the next affine.
             let aff1 = builder.new_affine("l1", l1, NUM_OUTPUT_BUCKETS * l2);
-            let aff2 = builder.new_affine("l2", l2, NUM_OUTPUT_BUCKETS * l3);
-            let aff3 = builder.new_affine("l3", l3, NUM_OUTPUT_BUCKETS);
+            let aff2 = builder.new_affine("l2", 2 * l2, NUM_OUTPUT_BUCKETS * l3);
+            let aff3 = builder.new_affine("l3", 2 * l3, NUM_OUTPUT_BUCKETS);
             let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
             let stm_hidden = ft(stm_inputs, 0, l1 / 2) * ft(stm_inputs, l1 / 2, l1);
             let ntm_hidden = ft(ntm_inputs, 0, l1 / 2) * ft(ntm_inputs, l1 / 2, l1);
             let hl1 = stm_hidden.concat(ntm_hidden);
-            let hl2 = aff1.forward(hl1).select(output_buckets).screlu();
-            let hl3 = aff2.forward(hl2).select(output_buckets).screlu();
-            aff3.forward(hl3).select(output_buckets)
+            // Skip from CReLU outputs (already [0,1]), not the raw affine.
+            // Raw skip drowned the MLP (nsce-10..50). Layer-wide clip(0,1) just
+            // slammed 28/32 L2 units into the walls (clip nsce-10).
+            let h2 = aff1.forward(hl1).select(output_buckets);
+            let c2 = h2.crelu();
+            let skip = c2.slice_rows(l2 - 2, l2 - 1) - c2.slice_rows(l2 - 1, l2);
+            let hl2 = c2.concat(c2 * c2);
+            let h3 = aff2.forward(hl2).select(output_buckets);
+            let c3 = h3.crelu();
+            let hl3 = c3.concat(c3 * c3);
+            aff3.forward(hl3).select(output_buckets) + skip
         });
 
     let output_directory = std::env::var("NSCE_CHECKPOINT_DIR").unwrap_or_else(|_| {
         if smoke {
             "../../tmp/bullet_smoke".to_string()
         } else {
-            "../../train/bullet_checkpoints".to_string()
+            "../../train/bullet_checkpoints_512mlp_skipact".to_string()
         }
     });
     std::fs::create_dir_all(&output_directory).ok();
