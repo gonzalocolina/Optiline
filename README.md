@@ -4,6 +4,8 @@
 
 **A UCI chess engine pairing a modern alpha–beta searcher with quantized NNUE evaluation — shipped alongside the fully gated, evidence-driven training pipeline that builds its networks.**
 
+[![Play online against the engine](https://img.shields.io/badge/%E2%96%B6_Play_online_against_the_engine-2ea44f?style=for-the-badge)](https://gonzalocolina.github.io/jugar/)
+
 [![CI](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/ci.yml?branch=master&label=CI)](https://github.com/gonzalocolina/Optiline/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/release.yml?label=Release)](https://github.com/gonzalocolina/Optiline/actions/workflows/release.yml)
 [![GitHub release](https://img.shields.io/github/v/release/gonzalocolina/Optiline?label=github%20release)](https://github.com/gonzalocolina/Optiline/releases/latest)
