@@ -39,6 +39,37 @@ UNICODE = {
     "p": "♟",
 }
 
+# Staunton drawings by Colin M.L. Burnett (Cburnett), GPL-2.0-or-later.
+# https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces
+_PIECE_FILES = {
+    "K": "K.svg",
+    "Q": "Q.svg",
+    "R": "R.svg",
+    "B": "B.svg",
+    "N": "N.svg",
+    "P": "P.svg",
+    "k": "k.svg",
+    "q": "q.svg",
+    "r": "r.svg",
+    "b": "b.svg",
+    "n": "n.svg",
+    "p": "p.svg",
+}
+
+
+def piece_markup() -> dict[str, str]:
+    """Inline SVG for each piece code, sized by the board CSS."""
+    markup: dict[str, str] = {}
+    folder = TOOLS / "pieces"
+    for code, filename in _PIECE_FILES.items():
+        markup[code] = (folder / filename).read_text(encoding="utf-8").strip()
+    return markup
+
+
+def _js_value(value: Any) -> str:
+    # Keep "</" out of the script tag so the HTML parser cannot close it early.
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
 
 def fen_board(fen: str) -> str:
     """64-character placement, a8..h1, empty squares as '.'."""
@@ -408,15 +439,15 @@ PLAY_HTML = r"""<!DOCTYPE html>
   .coord { color: #8b8374; font-size: 12px; display: grid; place-items: center; }
   .sq {
     width: 64px; height: 64px; display: grid; place-items: center;
-    font-size: 42px; cursor: pointer; user-select: none; position: relative;
+    cursor: pointer; user-select: none; position: relative;
   }
-  .light { background: #ecd9b0; }
+  .light { background: #f0d9b5; }
   .dark { background: #b58863; }
   .pc {
-    position: relative; z-index: 1; line-height: 1; pointer-events: none;
+    position: absolute; inset: 0; z-index: 1; pointer-events: none;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .4));
   }
-  .pc.w { color: #fff; }
-  .pc.b { color: #111; }
+  .pc svg { width: 100%; height: 100%; display: block; }
   .selected { outline: 3px solid #f4e27c; outline-offset: -3px; }
   .last::before {
     content: ""; position: absolute; inset: 0;
@@ -444,7 +475,7 @@ PLAY_HTML = r"""<!DOCTYPE html>
   @media (max-width: 820px) {
     main { grid-template-columns: 1fr; }
     .board-wrap { grid-template-columns: 18px repeat(8, 12vw); grid-template-rows: repeat(8, 12vw) 18px; }
-    .sq { width: 12vw; height: 12vw; font-size: 8vw; }
+    .sq { width: 12vw; height: 12vw; }
   }
 </style>
 </head>
@@ -482,7 +513,8 @@ PLAY_HTML = r"""<!DOCTYPE html>
   </aside>
 </main>
 <script>
-const PIECES = {K:'♚',Q:'♛',R:'♜',B:'♝',N:'♞',P:'♟',k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+const PIECES = __PIECES_JSON__;
+const BOOT = __BOOT_JSON__;
 let state = null, selected = null, thinking = false;
 
 function fenBoard(fen) {
@@ -525,8 +557,8 @@ function render() {
       el.dataset.sq = sq;
       if (pieces[idx] && pieces[idx] !== '.') {
         const glyph = document.createElement('span');
-        glyph.className = 'pc ' + (pieces[idx] === pieces[idx].toUpperCase() ? 'w' : 'b');
-        glyph.textContent = PIECES[pieces[idx]];
+        glyph.className = 'pc';
+        glyph.innerHTML = PIECES[pieces[idx]];
         el.appendChild(glyph);
       }
       el.onclick = () => onSquare(sq);
@@ -653,15 +685,26 @@ document.getElementById('time').onchange = () => post('/api/settings', {
   movetime_ms: +document.getElementById('time').value
 });
 
-fetch('/api/state').then(r => r.json()).then(async s => {
-  state = s;
+if (BOOT) {
+  state = BOOT;
   render();
-  await awaitEngine(s);
-});
+} else {
+  fetch('/api/state').then(r => r.json()).then(async s => {
+    state = s;
+    render();
+    await awaitEngine(s);
+  });
+}
 </script>
 </body>
 </html>
 """
+
+
+def play_page(boot: dict[str, Any] | None = None) -> str:
+    pieces = _js_value(piece_markup())
+    boot_js = "null" if boot is None else _js_value(boot)
+    return PLAY_HTML.replace("__PIECES_JSON__", pieces).replace("__BOOT_JSON__", boot_js)
 
 
 class PlayHandler(BaseHTTPRequestHandler):
@@ -688,7 +731,7 @@ class PlayHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            body = PLAY_HTML.encode()
+            body = play_page().encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

@@ -7,7 +7,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
-from play import ascii_board, resolve_move, uci_to_san  # noqa: E402
+from play import ascii_board, play_page, resolve_move, uci_to_san  # noqa: E402
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 START_LEGAL = [
@@ -81,6 +81,13 @@ class SanTest(unittest.TestCase):
         self.assertIn("r n b q k b n r", text)
         self.assertIn("R N B Q K B N R", text)
         self.assertIn("turno: blancas", text)
+
+    def test_play_page_embeds_staunton_pieces(self) -> None:
+        html = play_page()
+        self.assertIn("const PIECES = {", html)
+        self.assertIn("const BOOT = null;", html)
+        self.assertIn("\\u003csvg", html)
+        self.assertNotIn("♚", html)
 
 
 if __name__ == "__main__":
