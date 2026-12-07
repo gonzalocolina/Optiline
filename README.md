@@ -4,8 +4,6 @@
 
 **A UCI chess engine pairing a modern alpha–beta searcher with quantized NNUE evaluation — shipped alongside the fully gated, evidence-driven training pipeline that builds its networks.**
 
-[![Play online against the engine](https://img.shields.io/badge/%E2%96%B6_Play_online_against_the_engine-2ea44f?style=for-the-badge)](https://gonzalocolina.github.io/jugar/)
-
 [![CI](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/ci.yml?branch=master&label=CI)](https://github.com/gonzalocolina/Optiline/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/release.yml?label=Release)](https://github.com/gonzalocolina/Optiline/actions/workflows/release.yml)
 [![GitHub release](https://img.shields.io/github/v/release/gonzalocolina/Optiline?label=github%20release)](https://github.com/gonzalocolina/Optiline/releases/latest)
@@ -15,6 +13,8 @@
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.10-3776AB?logo=python&logoColor=white)](train)
 [![Strength](https://img.shields.io/badge/~3100%20%C2%B1%2035%20Elo-SF18%20UCI__Elo%20scale%2C%20100%20ms-brightgreen)](experiments/20261114_simple1024_test80_elo/report.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0-red)](LICENSE)
+
+[![Play online against the engine](https://img.shields.io/badge/%E2%96%B6_Play_online_against_the_engine-2ea44f?style=for-the-badge)](https://gonzalocolina.github.io/jugar/)
 
 </div>
 
