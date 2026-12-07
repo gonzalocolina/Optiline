@@ -14,7 +14,7 @@
 [![Strength](https://img.shields.io/badge/~3100%20%C2%B1%2035%20Elo-SF18%20UCI__Elo%20scale%2C%20100%20ms-brightgreen)](experiments/20261114_simple1024_test80_elo/report.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0-red)](LICENSE)
 
-[![Play online against the engine](https://img.shields.io/badge/%E2%96%B6_Play_online_against_the_engine-2ea44f?style=for-the-badge)](https://gonzalocolina.github.io/jugar/)
+[![Play online against the engine in your browser](https://img.shields.io/badge/Play_online_against_the_engine_in_your_browser-2ea44f?style=for-the-badge)](https://gonzalocolina.github.io/jugar/)
 
 </div>
 
