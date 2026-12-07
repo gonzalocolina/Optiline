@@ -25,7 +25,7 @@
 ## At a Glance
 
 <p align="center">
-  <img src="assets/web-board.png" alt="Local web board: playing against NSCE (depth 19, 1 s per move)" width="720">
+  <img src="assets/web-board.png" alt="Web board: playing Optiline (depth 19, 1 s per move)" width="720">
 </p>
 
 - **What it is:** A high-performance chess engine written in C++20 (bitboards, PVS search, SIMD NNUE evaluation with AVX2 kernels), coupled with a complete Python and GPU/bullet pipeline that generates self-play data, trains, quantizes, and promotes neural networks.

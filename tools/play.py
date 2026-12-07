@@ -216,7 +216,7 @@ class Game:
         self.last_score_cp = 0
         self.last_depth = 0
         self.last_nps = 0
-        self.message = "Nueva partida."
+        self.message = "New game."
         self.engine.new_game()
 
     def _fen_key(self) -> str:
@@ -256,55 +256,55 @@ class Game:
     def maybe_engine_move(self) -> str | None:
         state = self.status()
         if state != "ongoing":
-            self.message = _status_es(state)
+            self.message = _status_text(state)
             return None
         if self._human_ply(len(self.moves)):
             return None
         uci = self._search()
         if uci in ("0000", "(none)", "none"):
-            self.message = _status_es(self.status())
+            self.message = _status_text(self.status())
             return None
         san = self._record(uci)
         state = self.status()
         if state != "ongoing":
-            self.message = f"NSCE juega {san}. {_status_es(state)}"
+            self.message = f"Optiline plays {san}. {_status_text(state)}"
         else:
-            self.message = f"NSCE juega {san}."
+            self.message = f"Optiline plays {san}."
         return uci
 
     def play_human(self, text: str) -> str:
         if self.status() != "ongoing":
-            raise ValueError(_status_es(self.status()))
+            raise ValueError(_status_text(self.status()))
         if not self._human_ply(len(self.moves)):
-            raise ValueError("No es tu turno.")
+            raise ValueError("Not your turn.")
         uci = resolve_move(text, self.fen(), self.legal())
         if uci is None:
-            raise ValueError(f"Jugada ilegal: {text}")
+            raise ValueError(f"Illegal move: {text}")
         san = self._record(uci)
         state = self.status()
         if state != "ongoing":
-            self.message = f"Juegas {san}. {_status_es(state)}"
+            self.message = f"You play {san}. {_status_text(state)}"
         else:
-            self.message = f"Juegas {san}."
+            self.message = f"You play {san}."
         return san
 
     def undo(self) -> None:
         if not self.moves:
-            self.message = "No hay jugadas que deshacer."
+            self.message = "Nothing to undo."
             return
         if not self._human_ply(len(self.moves) - 1) and len(self.moves) >= 2:
             self.moves.pop()
             self.sans.pop()
         self.moves.pop()
         self.sans.pop()
-        self.message = "Deshecho."
+        self.message = "Undone."
 
     def hint(self) -> str:
         if self.status() != "ongoing":
-            raise ValueError(_status_es(self.status()))
+            raise ValueError(_status_text(self.status()))
         uci = self._search()
         san = uci_to_san(self.fen(), uci, self.legal()) if uci not in ("0000", "(none)", "none") else uci
-        self.message = f"Pista: {san} ({uci})"
+        self.message = f"Hint: {san} ({uci})"
         return uci
 
     def snapshot(self) -> dict[str, Any]:
@@ -324,16 +324,16 @@ class Game:
             "movetime_ms": self.movetime_ms,
             "label": self.label,
             "engine_to_move": status == "ongoing" and not self._human_ply(len(self.moves)),
-            "message": self.message or _status_es(status),
+            "message": self.message or _status_text(status),
         }
 
 
-def _status_es(status: str) -> str:
+def _status_text(status: str) -> str:
     return {
-        "ongoing": "Tu turno.",
-        "checkmate": "Jaque mate.",
-        "stalemate": "Ahogado.",
-        "draw": "Tablas.",
+        "ongoing": "Your turn.",
+        "checkmate": "Checkmate.",
+        "stalemate": "Stalemate.",
+        "draw": "Draw.",
     }.get(status, status)
 
 
@@ -350,7 +350,7 @@ def run_cli(game: Game) -> None:
         if game.message:
             print(game.message)
         if status != "ongoing":
-            print(_status_es(status))
+            print(_status_text(status))
             cmd = input("new / quit > ").strip().lower()
             if cmd in ("quit", "exit", "q"):
                 return
@@ -420,11 +420,11 @@ def _pair_sans(sans: list[str]) -> list[str]:
 
 
 PLAY_HTML = r"""<!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Jugar vs NSCE</title>
+<title>Play Optiline</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -507,21 +507,21 @@ PLAY_HTML = r"""<!DOCTYPE html>
 <body>
 <main>
   <div class="top">
-    <h1 id="title">NSCE</h1>
+    <h1 id="title">Optiline v0.13</h1>
     <p class="eval" id="meta"></p>
   </div>
   <div class="stage">
     <div id="board" class="board-wrap"></div>
     <aside>
-      <p class="msg" id="msg">Cargando…</p>
+      <p class="msg" id="msg">Loading…</p>
       <div class="fields">
         <label>Color
           <select id="color">
-            <option value="white">Blancas</option>
-            <option value="black">Negras</option>
+            <option value="white">White</option>
+            <option value="black">Black</option>
           </select>
         </label>
-        <label>Tiempo
+        <label>Time
           <select id="time">
             <option value="200">0.2 s</option>
             <option value="500">0.5 s</option>
@@ -531,20 +531,20 @@ PLAY_HTML = r"""<!DOCTYPE html>
         </label>
       </div>
       <div class="promo" id="promo" hidden>
-        <span class="sheet-label">Coronación</span>
+        <span class="sheet-label">Promotion</span>
         <div class="promo-btns">
-          <button type="button" data-p="q">Dama</button>
-          <button type="button" data-p="r">Torre</button>
-          <button type="button" data-p="b">Alfil</button>
-          <button type="button" data-p="n">Caballo</button>
+          <button type="button" data-p="q">Queen</button>
+          <button type="button" data-p="r">Rook</button>
+          <button type="button" data-p="b">Bishop</button>
+          <button type="button" data-p="n">Knight</button>
         </div>
       </div>
       <div class="actions">
-        <button id="new" type="button">Nueva</button>
-        <button id="undo" type="button">Deshacer</button>
-        <button id="hint" type="button">Pista</button>
+        <button id="new" type="button">New</button>
+        <button id="undo" type="button">Undo</button>
+        <button id="hint" type="button">Hint</button>
       </div>
-      <p class="sheet-label">Jugadas</p>
+      <p class="sheet-label">Moves</p>
       <div class="moves" id="moves"></div>
     </aside>
   </div>
@@ -610,15 +610,15 @@ function render() {
     lab.textContent = 'abcdefgh'[file];
     boardEl.appendChild(lab);
   }
-  document.getElementById('title').textContent = state.label || 'NSCE';
+  document.getElementById('title').textContent = 'Optiline v0.13';
   document.getElementById('msg').textContent = thinking
-    ? 'NSCE piensa…'
+    ? 'Optiline is thinking…'
     : ((state && state.message) || '');
   const meta = document.getElementById('meta');
   if (state.depth) {
     const pawns = state.last_score_cp / 100;
     const shown = (pawns > 0 ? '+' : '') + pawns.toFixed(2);
-    meta.textContent = shown + ' · profundidad ' + state.depth;
+    meta.textContent = shown + ' · depth ' + state.depth;
     meta.className = 'eval ' + (state.last_score_cp > 15 ? 'up' : state.last_score_cp < -15 ? 'down' : '');
   } else {
     meta.textContent = '';
@@ -638,7 +638,7 @@ function renderMoves(sans) {
   if (!sans.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = 'Sin jugadas';
+    empty.textContent = 'No moves yet';
     box.appendChild(empty);
     return;
   }
@@ -835,7 +835,7 @@ class PlayHandler(BaseHTTPRequestHandler):
             if path == "/api/new":
                 human = body.get("human", self.game.human)
                 if human not in ("white", "black"):
-                    raise ValueError("color inválido")
+                    raise ValueError("invalid color")
                 if "movetime_ms" in body:
                     self.game.movetime_ms = int(body["movetime_ms"])
                 self.game.reset(human)
