@@ -433,8 +433,10 @@ PLAY_HTML = r"""<!DOCTYPE html>
     background: #14161c; color: #ece7dc; min-height: 100vh;
     display: flex; justify-content: center; padding: 24px;
   }
-  main { display: grid; gap: 20px; grid-template-columns: auto 280px; align-items: start; }
-  h1 { font-size: 1.15rem; margin: 0 0 12px; font-weight: 600; }
+  main { width: max-content; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 1.15rem; margin: 0; font-weight: 650; letter-spacing: .01em; }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  .stage { display: grid; grid-template-columns: auto 300px; gap: 16px; align-items: stretch; }
   .board-wrap { display: grid; grid-template-columns: 18px repeat(8, 64px); grid-template-rows: repeat(8, 64px) 18px; }
   .coord { color: #8b8374; font-size: 12px; display: grid; place-items: center; }
   .sq {
@@ -461,61 +463,96 @@ PLAY_HTML = r"""<!DOCTYPE html>
     content: ""; width: 58px; height: 58px; border-radius: 50%;
     border: 4px solid rgba(20,22,28,.32); position: absolute;
   }
-  aside { background: #1d2129; border-radius: 12px; padding: 16px; }
-  .msg { min-height: 2.4em; color: #d8c9a3; }
-  .moves { height: 220px; overflow: auto; background: #14161c; padding: 8px 10px;
-           border-radius: 8px; font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.5; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+  aside {
+    background: #1d2129; border-radius: 12px; padding: 16px;
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .msg { margin: 0 0 12px; min-height: 1.4em; color: #f3ead6; font-size: 1.02rem; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .fields label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #9a9284; }
+  .fields select { width: 100%; }
+  .actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .sheet-label { margin: 14px 0 6px; color: #9a9284; font-size: 12px; }
+  .promo .sheet-label { margin: 0; }
+  .moves {
+    flex: 1; min-height: 0; overflow: auto; background: #14161c; padding: 6px;
+    border-radius: 8px; font-variant-numeric: tabular-nums; font-size: 14px;
+  }
+  .mv { display: grid; grid-template-columns: 2.4em 1fr 1fr; gap: 6px; padding: 4px 8px; border-radius: 6px; }
+  .mv:nth-child(odd) { background: rgba(255,255,255,.035); }
+  .mv .n { color: #8b8374; }
+  .mv .on { color: #f4e27c; }
+  .empty { color: #8b8374; padding: 8px; }
+  .promo { margin-top: 10px; }
+  .promo[hidden] { display: none; }
+  .promo-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
   button, select {
     background: #2c3340; color: inherit; border: 0; border-radius: 8px;
     padding: 8px 10px; cursor: pointer; font: inherit;
   }
+  button { white-space: nowrap; }
   button:hover { background: #3a4252; }
-  .meta { color: #9a9284; font-size: 13px; }
+  .eval { margin: 0; color: #c8bfb0; font-variant-numeric: tabular-nums; font-size: .95rem; }
+  .eval.up { color: #9dcc8a; }
+  .eval.down { color: #e0a090; }
   @media (max-width: 820px) {
-    main { grid-template-columns: 1fr; }
+    main { width: 100%; }
+    .stage { grid-template-columns: 1fr; }
     .board-wrap { grid-template-columns: 18px repeat(8, 12vw); grid-template-rows: repeat(8, 12vw) 18px; }
     .sq { width: 12vw; height: 12vw; }
+    .moves { flex: none; max-height: 220px; }
   }
 </style>
 </head>
 <body>
 <main>
-  <section>
+  <div class="top">
     <h1 id="title">NSCE</h1>
+    <p class="eval" id="meta"></p>
+  </div>
+  <div class="stage">
     <div id="board" class="board-wrap"></div>
-  </section>
-  <aside>
-    <p class="msg" id="msg">Cargando…</p>
-    <p class="meta" id="meta"></p>
-    <div class="row">
-      <label>Color
-        <select id="color">
-          <option value="white">Blancas</option>
-          <option value="black">Negras</option>
-        </select>
-      </label>
-      <label>Tiempo
-        <select id="time">
-          <option value="200">0.2 s</option>
-          <option value="500">0.5 s</option>
-          <option value="1000" selected>1 s</option>
-          <option value="3000">3 s</option>
-        </select>
-      </label>
-    </div>
-    <div class="row">
-      <button id="new">Nueva</button>
-      <button id="undo">Deshacer</button>
-      <button id="hint">Pista</button>
-    </div>
-    <div class="moves" id="moves"></div>
-  </aside>
+    <aside>
+      <p class="msg" id="msg">Cargando…</p>
+      <div class="fields">
+        <label>Color
+          <select id="color">
+            <option value="white">Blancas</option>
+            <option value="black">Negras</option>
+          </select>
+        </label>
+        <label>Tiempo
+          <select id="time">
+            <option value="200">0.2 s</option>
+            <option value="500">0.5 s</option>
+            <option value="1000" selected>1 s</option>
+            <option value="3000">3 s</option>
+          </select>
+        </label>
+      </div>
+      <div class="promo" id="promo" hidden>
+        <span class="sheet-label">Coronación</span>
+        <div class="promo-btns">
+          <button type="button" data-p="q">Dama</button>
+          <button type="button" data-p="r">Torre</button>
+          <button type="button" data-p="b">Alfil</button>
+          <button type="button" data-p="n">Caballo</button>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="new" type="button">Nueva</button>
+        <button id="undo" type="button">Deshacer</button>
+        <button id="hint" type="button">Pista</button>
+      </div>
+      <p class="sheet-label">Jugadas</p>
+      <div class="moves" id="moves"></div>
+    </aside>
+  </div>
 </main>
 <script>
 const PIECES = __PIECES_JSON__;
 const BOOT = __BOOT_JSON__;
-let state = null, selected = null, thinking = false;
+let state = null, selected = null, thinking = false, pendingPromo = null;
 
 function fenBoard(fen) {
   const out = [];
@@ -548,7 +585,8 @@ function render() {
       const sq = sqName(file, rank);
       const idx = (8 - rank) * 8 + file;
       const el = document.createElement('div');
-      const light = (file + rank) % 2 === 1;
+      // a1 is dark: file 0 + rank 1 is odd.
+      const light = (file + rank) % 2 === 0;
       el.className = 'sq ' + (light ? 'light' : 'dark');
       if (selected === sq) el.classList.add('selected');
       if (last && (last.slice(0,2) === sq || last.slice(2,4) === sq)) el.classList.add('last');
@@ -573,23 +611,53 @@ function render() {
     boardEl.appendChild(lab);
   }
   document.getElementById('title').textContent = state.label || 'NSCE';
-  let msg = (state && state.message) || '';
-  if (thinking) msg = msg ? (msg + ' NSCE piensa…') : 'NSCE piensa…';
-  document.getElementById('msg').textContent = msg;
-  const evalTxt = state.depth
-    ? `eval ${state.last_score_cp > 0 ? '+' : ''}${state.last_score_cp} cp · d${state.depth}`
-    : '';
-  document.getElementById('meta').textContent = evalTxt;
-  document.getElementById('moves').textContent = pairSans(state.sans).join('\n');
+  document.getElementById('msg').textContent = thinking
+    ? 'NSCE piensa…'
+    : ((state && state.message) || '');
+  const meta = document.getElementById('meta');
+  if (state.depth) {
+    const pawns = state.last_score_cp / 100;
+    const shown = (pawns > 0 ? '+' : '') + pawns.toFixed(2);
+    meta.textContent = shown + ' · profundidad ' + state.depth;
+    meta.className = 'eval ' + (state.last_score_cp > 15 ? 'up' : state.last_score_cp < -15 ? 'down' : '');
+  } else {
+    meta.textContent = '';
+    meta.className = 'eval';
+  }
+  renderMoves(state.sans || []);
   document.getElementById('color').value = state.human;
+  const time = document.getElementById('time');
+  if ([...time.options].some(o => +o.value === state.movetime_ms)) {
+    time.value = String(state.movetime_ms);
+  }
 }
 
-function pairSans(sans) {
-  const rows = [];
-  for (let i = 0; i < sans.length; i += 2) {
-    rows.push(`${i/2+1}. ${sans[i]}${sans[i+1] ? ' ' + sans[i+1] : ''}`);
+function renderMoves(sans) {
+  const box = document.getElementById('moves');
+  box.innerHTML = '';
+  if (!sans.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Sin jugadas';
+    box.appendChild(empty);
+    return;
   }
-  return rows;
+  for (let i = 0; i < sans.length; i += 2) {
+    const row = document.createElement('div');
+    row.className = 'mv';
+    const num = document.createElement('span');
+    num.className = 'n';
+    num.textContent = (i / 2 + 1) + '.';
+    const white = document.createElement('span');
+    white.textContent = sans[i];
+    const black = document.createElement('span');
+    black.textContent = sans[i + 1] || '';
+    if (i === sans.length - 1) white.classList.add('on');
+    if (i + 1 === sans.length - 1) black.classList.add('on');
+    row.append(num, white, black);
+    box.appendChild(row);
+  }
+  box.scrollTop = box.scrollHeight;
 }
 
 function needsPromo(from, to) {
@@ -599,8 +667,14 @@ function needsPromo(from, to) {
   return pawn && (to[1] === '8' || to[1] === '1');
 }
 
+function hidePromo() {
+  pendingPromo = null;
+  document.getElementById('promo').hidden = true;
+}
+
 async function onSquare(sq) {
   if (thinking || state.status !== 'ongoing') return;
+  if (pendingPromo) hidePromo();
   const pieces = fenBoard(state.fen);
   const idx = (8 - +sq[1]) * 8 + (sq.charCodeAt(0) - 97);
   const piece = pieces[idx];
@@ -616,8 +690,11 @@ async function onSquare(sq) {
   const matches = state.legal.filter(m => m.slice(0,4) === uci);
   if (!matches.length) { selected = mine ? sq : null; render(); return; }
   if (needsPromo(selected, sq) || matches.length > 1) {
-    const p = (prompt('Coronación: q r b n', 'q') || 'q').toLowerCase().slice(0,1);
-    uci += 'qrbn'.includes(p) ? p : 'q';
+    pendingPromo = uci;
+    selected = null;
+    document.getElementById('promo').hidden = false;
+    render();
+    return;
   }
   selected = null;
   await submitMove(uci);
@@ -673,7 +750,15 @@ async function newGame() {
   }
 }
 
-document.getElementById('new').onclick = () => newGame();
+document.querySelectorAll('#promo button').forEach(btn => {
+  btn.onclick = async () => {
+    if (!pendingPromo || thinking) return;
+    const uci = pendingPromo + btn.dataset.p;
+    hidePromo();
+    await submitMove(uci);
+  };
+});
+document.getElementById('new').onclick = () => { hidePromo(); newGame(); };
 document.getElementById('undo').onclick = async () => { await post('/api/undo', {}); };
 document.getElementById('hint').onclick = async () => {
   thinking = true; render();
