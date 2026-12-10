@@ -4,6 +4,7 @@
 #include "nsce/eval.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -12,6 +13,11 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+#if defined(__AVX2__) || defined(__wasm_simd128__)
+#define NSCE_SIMD_KERNELS 1
 #endif
 
 namespace nsce {
@@ -180,6 +186,94 @@ inline void per1_clamp(const int16_t* acc, int16_t* out, int n, int qa) {
                        _mm256_min_epi16(_mm256_max_epi16(xv, zero), vqa));
   }
 }
+#elif defined(__wasm_simd128__)
+// WASM SIMD128 versions of the AVX2 kernels: same names, same integer results,
+// 8 int16 lanes per vector instead of 16.
+inline v128_t ld(const void* p) { return wasm_v128_load(p); }
+inline void st(void* p, v128_t v) { wasm_v128_store(p, v); }
+
+inline void acc_add_avx(int16_t* acc, const int16_t* col) {
+  for (int h = 0; h < NnueNet::kHidden; h += 8) st(acc + h, wasm_i16x8_add_sat(ld(acc + h), ld(col + h)));
+}
+inline void acc_sub_avx(int16_t* acc, const int16_t* col) {
+  for (int h = 0; h < NnueNet::kHidden; h += 8) st(acc + h, wasm_i16x8_sub_sat(ld(acc + h), ld(col + h)));
+}
+inline int32_t hsum_i32x4(v128_t s) {
+  return wasm_i32x4_extract_lane(s, 0) + wasm_i32x4_extract_lane(s, 1) +
+         wasm_i32x4_extract_lane(s, 2) + wasm_i32x4_extract_lane(s, 3);
+}
+inline int64_t hsum_i32x4_wide(v128_t s) {
+  return static_cast<int64_t>(wasm_i32x4_extract_lane(s, 0)) + wasm_i32x4_extract_lane(s, 1) +
+         static_cast<int64_t>(wasm_i32x4_extract_lane(s, 2)) + wasm_i32x4_extract_lane(s, 3);
+}
+inline int32_t affine_avx(const int16_t* acc, const int16_t* w1, int32_t bias) {
+  v128_t sum = wasm_i32x4_splat(0);
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vmax = wasm_i16x8_splat(static_cast<int16_t>(127 * NnueNet::kWeightScale));
+  for (int h = 0; h < NnueNet::kHidden; h += 8) {
+    v128_t x = wasm_i16x8_min(wasm_i16x8_max(ld(acc + h), zero), vmax);
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(x, ld(w1 + h)));
+  }
+  return bias + hsum_i32x4(sum);
+}
+inline int32_t affine_dual_avx(const int16_t* own, const int16_t* opp, const int16_t* w1, int32_t bias) {
+  v128_t sum = wasm_i32x4_splat(0);
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vmax = wasm_i16x8_splat(static_cast<int16_t>(127 * NnueNet::kWeightScale));
+  const int16_t* w_opp = w1 + NnueNet::kHidden;
+  for (int h = 0; h < NnueNet::kHidden; h += 8) {
+    v128_t x0 = wasm_i16x8_min(wasm_i16x8_max(ld(own + h), zero), vmax);
+    v128_t x1 = wasm_i16x8_min(wasm_i16x8_max(ld(opp + h), zero), vmax);
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(x0, ld(w1 + h)));
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(x1, ld(w_opp + h)));
+  }
+  return bias + hsum_i32x4(sum);
+}
+inline void per1_acc_add2(int16_t* acc_w, int16_t* acc_b, const int16_t* col_w, const int16_t* col_b, int n) {
+  for (int h = 0; h < n; h += 8) {
+    st(acc_w + h, wasm_i16x8_add_sat(ld(acc_w + h), ld(col_w + h)));
+    st(acc_b + h, wasm_i16x8_add_sat(ld(acc_b + h), ld(col_b + h)));
+  }
+}
+inline void per1_acc_sub2(int16_t* acc_w, int16_t* acc_b, const int16_t* col_w, const int16_t* col_b, int n) {
+  for (int h = 0; h < n; h += 8) {
+    st(acc_w + h, wasm_i16x8_sub_sat(ld(acc_w + h), ld(col_w + h)));
+    st(acc_b + h, wasm_i16x8_sub_sat(ld(acc_b + h), ld(col_b + h)));
+  }
+}
+inline int64_t per1_dot_i16(const int32_t* a, const int16_t* w, int n) {
+  v128_t acc = wasm_i64x2_splat(0);
+  for (int i = 0; i < n; i += 4) {
+    const v128_t wv = wasm_i32x4_extend_low_i16x8(wasm_v128_load64_zero(w + i));
+    const v128_t p = wasm_i32x4_mul(ld(a + i), wv);
+    acc = wasm_i64x2_add(acc, wasm_i64x2_extend_low_i32x4(p));
+    acc = wasm_i64x2_add(acc, wasm_i64x2_extend_high_i32x4(p));
+  }
+  return wasm_i64x2_extract_lane(acc, 0) + wasm_i64x2_extract_lane(acc, 1);
+}
+inline int64_t per1_sq_dot(const int16_t* x, const int16_t* w, int n) {
+  v128_t sum = wasm_i32x4_splat(0);
+  for (int i = 0; i < n; i += 8) {
+    const v128_t xv = ld(x + i);
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(wasm_i16x8_mul(xv, ld(w + i)), xv));
+  }
+  return hsum_i32x4_wide(sum);
+}
+inline int64_t per1_screlu_dot(const int16_t* acc, const int16_t* w, int n, int qa) {
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vqa = wasm_i16x8_splat(static_cast<int16_t>(qa));
+  v128_t sum = wasm_i32x4_splat(0);
+  for (int i = 0; i < n; i += 8) {
+    const v128_t xv = wasm_i16x8_min(wasm_i16x8_max(ld(acc + i), zero), vqa);
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(wasm_i16x8_mul(xv, ld(w + i)), xv));
+  }
+  return hsum_i32x4_wide(sum);
+}
+inline void per1_clamp(const int16_t* acc, int16_t* out, int n, int qa) {
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vqa = wasm_i16x8_splat(static_cast<int16_t>(qa));
+  for (int i = 0; i < n; i += 8) st(out + i, wasm_i16x8_min(wasm_i16x8_max(ld(acc + i), zero), vqa));
+}
 #endif
 
 bool fits_sq_kernel(const std::vector<int16_t>& weights, int qa) {
@@ -264,10 +358,18 @@ bool Nnue::load_default_from_hce() {
 }
 
 bool Nnue::load(const std::string& path) {
+  static std::atomic<uint64_t> serials{0};
+  if (!load_impl(path)) return false;
+  net_.serial = ++serials;
+  return true;
+}
+
+bool Nnue::load_impl(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) return false;
   char magic[8]{};
   in.read(magic, 8);
+  if (std::strncmp(magic, "NSCEPER2", 8) == 0) return load_per2(in, path);
   if (std::strncmp(magic, "NSCEPER1", 8) == 0) {
     int32_t hidden = 0, features = 0, buckets = 0, l2 = 0, l3 = 0, qa = 0, qb = 0, scale = 0;
     in.read(reinterpret_cast<char*>(&hidden), 4);
@@ -280,7 +382,7 @@ bool Nnue::load(const std::string& path) {
     in.read(reinterpret_cast<char*>(&scale), 4);
     if (!in || features != NnueNet::kFeatures || qa <= 0 || qb <= 0 || scale <= 0) return false;
     // Simple and HL take any accumulator width the AVX2 kernels can step over.
-    const bool width_ok = hidden >= 16 && hidden <= NnueNet::kPer1Acc && hidden % 16 == 0;
+    const bool width_ok = hidden >= 16 && hidden <= NnueNet::kPer1MaxFt && hidden % 16 == 0;
     const bool simple = (width_ok && l2 == 0 && l3 == 0 &&
                          (buckets == 0 || buckets == NnueNet::kPer1Buckets));
     const bool hl = (width_ok && buckets == 0 && l2 == NnueNet::kPer1Hl && l3 == 1);
@@ -418,7 +520,7 @@ void Nnue::add_piece_for(NnueAccumulator& acc, Color perspective, Piece pc, Squa
                                              acc.mirror[perspective], pc, sq)
                                : halfkp_feature(perspective, acc.king_bucket[perspective], pc, sq);
   const auto& column = net_.halfkp_w0[feature];
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
   acc_add_avx(acc.half[perspective].data(), column.data());
 #else
   for (int h = 0; h < NnueNet::kHidden; ++h)
@@ -432,7 +534,7 @@ void Nnue::remove_piece_for(NnueAccumulator& acc, Color perspective, Piece pc, S
                                              acc.mirror[perspective], pc, sq)
                                : halfkp_feature(perspective, acc.king_bucket[perspective], pc, sq);
   const auto& column = net_.halfkp_w0[feature];
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
   acc_sub_avx(acc.half[perspective].data(), column.data());
 #else
   for (int h = 0; h < NnueNet::kHidden; ++h)
@@ -456,12 +558,16 @@ void Nnue::refresh_perspective(const Position& pos, NnueAccumulator& acc, Color 
 
 void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
   if (pc == NO_PIECE) return;
+  if (net_.per2) {
+    per2_add(acc, pc, sq);
+    return;
+  }
   if (net_.per1) {
     ++acc.piece_count;
     const int ft = net_.per1_ft;
     const int16_t* col_w = net_.per1_w0.data() + per1_feature(WHITE, pc, sq) * ft;
     const int16_t* col_b = net_.per1_w0.data() + per1_feature(BLACK, pc, sq) * ft;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     per1_acc_add2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), col_w, col_b, ft);
 #else
     for (int h = 0; h < ft; ++h) {
@@ -481,7 +587,7 @@ void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
   // colour-flipped board; evaluate() subtracts the two passes.
   const auto& col = net_.w0[nnue_feature(pc, sq)];
   const auto& flipped = net_.w0[per1_feature(BLACK, pc, sq)];
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
   acc_add_avx(acc.v.data(), col.data());
   acc_add_avx(acc.half[BLACK].data(), flipped.data());
 #else
@@ -494,12 +600,16 @@ void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
 
 void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
   if (pc == NO_PIECE) return;
+  if (net_.per2) {
+    per2_remove(acc, pc, sq);
+    return;
+  }
   if (net_.per1) {
     if (acc.piece_count) --acc.piece_count;
     const int ft = net_.per1_ft;
     const int16_t* col_w = net_.per1_w0.data() + per1_feature(WHITE, pc, sq) * ft;
     const int16_t* col_b = net_.per1_w0.data() + per1_feature(BLACK, pc, sq) * ft;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     per1_acc_sub2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), col_w, col_b, ft);
 #else
     for (int h = 0; h < ft; ++h) {
@@ -516,7 +626,7 @@ void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
   }
   const auto& col = net_.w0[nnue_feature(pc, sq)];
   const auto& flipped = net_.w0[per1_feature(BLACK, pc, sq)];
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
   acc_sub_avx(acc.v.data(), col.data());
   acc_sub_avx(acc.half[BLACK].data(), flipped.data());
 #else
@@ -529,6 +639,10 @@ void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
 
 void Nnue::update_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from,
                             Square to) const {
+  if (net_.per2) {
+    per2_king_move(acc, pos, king, from, to);
+    return;
+  }
   const Color us = color_of(king);
   const Color them = ~us;
   int mirror = 0;
@@ -546,6 +660,10 @@ void Nnue::update_king_move(NnueAccumulator& acc, const Position& pos, Piece kin
 
 void Nnue::refresh(const Position& pos, NnueAccumulator& acc) const {
   acc.threats_valid = false;
+  if (net_.per2) {
+    per2_refresh(pos, acc);
+    return;
+  }
   if (net_.per1) {
     acc.piece_count = 0;
     acc.per1[WHITE] = net_.per1_b0;
@@ -585,6 +703,7 @@ void Nnue::refresh(const Position& pos, NnueAccumulator& acc) const {
 }
 
 int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
+  if (net_.per2) return per2_evaluate(acc, stm);
   if (net_.per1 && net_.per1_simple) {
     const int qa = net_.per1_qa;
     const int qb = net_.per1_qb;
@@ -592,7 +711,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
     const int bucket = net_.per1_out_buckets > 1 ? per1_output_bucket(acc.piece_count) : 0;
     const int16_t* w1 = net_.per1_simple_w1.data() + static_cast<std::size_t>(bucket) * (2 * ft);
     int64_t sum = 0;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     if (net_.per1_fast) {
       sum = per1_screlu_dot(acc.per1[stm].data(), w1, ft, qa) +
             per1_screlu_dot(acc.per1[~stm].data(), w1 + ft, ft, qa);
@@ -618,7 +737,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
     const int ft = net_.per1_ft;
     // Clamped activations, side to move first. Squared inside the dot.
     alignas(32) std::array<int16_t, 2 * NnueNet::kPer1Acc> act;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     per1_clamp(acc.per1[stm].data(), act.data(), ft, qa);
     per1_clamp(acc.per1[~stm].data(), act.data() + ft, ft, qa);
 #else
@@ -631,7 +750,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
     for (int j = 0; j < NnueNet::kPer1Hl; ++j) {
       const int16_t* w = net_.per1_hl_w1.data() + static_cast<std::size_t>(j) * (2 * ft);
       int64_t s = 0;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
       if (net_.per1_fast) {
         s = per1_sq_dot(act.data(), w, ft) + per1_sq_dot(act.data() + ft, w + ft, ft);
       } else
@@ -643,7 +762,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
       const int x = std::clamp(static_cast<int>(s / qb), 0, qa);
       h[j] = x * x;
     }
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     int64_t sum = per1_dot_i16(h.data(), net_.per1_hl_w2.data(), NnueNet::kPer1Hl);
 #else
     int64_t sum = 0;
@@ -671,7 +790,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
 
     std::array<int64_t, NnueNet::kPer1L2> h2pre{};
     for (int j = 0; j < NnueNet::kPer1L2; ++j) {
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
       int64_t s = per1_dot_i16(pair.data(), net_.per1_l1w[bucket][j].data(), NnueNet::kPer1Hidden);
 #else
       int64_t s = 0;
@@ -696,7 +815,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
 
     std::array<int64_t, NnueNet::kPer1L3> h3pre{};
     for (int j = 0; j < NnueNet::kPer1L3; ++j) {
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
       int64_t s = per1_dot_i16(h2.data(), net_.per1_l2w[bucket][j].data(), NnueNet::kPer1L2Act);
 #else
       int64_t s = 0;
@@ -714,7 +833,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
       h3[NnueNet::kPer1L3 + j] = x * x / qa;
     }
 
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     int64_t sum = per1_dot_i16(h3.data(), net_.per1_l3w[bucket].data(), NnueNet::kPer1L3Act);
 #else
     int64_t sum = 0;
@@ -728,7 +847,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
   }
   if (net_.halfkp) {
     int32_t sum = net_.b1;
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
     sum = affine_dual_avx(acc.half[stm].data(), acc.half[~stm].data(), net_.halfkp_w1.data(), net_.b1);
 #else
     for (int side = 0; side < 2; ++side) {
@@ -745,7 +864,7 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
   }
   // White's pass minus the same net on the colour-flipped board. The output
   // bias cancels, and swapping colours negates the score exactly.
-#if defined(__AVX2__)
+#if defined(NSCE_SIMD_KERNELS)
   const int32_t sum = affine_avx(acc.v.data(), net_.w1.data(), 0) -
                       affine_avx(acc.half[BLACK].data(), net_.w1.data(), 0);
 #else

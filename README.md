@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/ci.yml?branch=master&label=CI)](https://github.com/gonzalocolina/Optiline/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/actions/workflow/status/gonzalocolina/Optiline/release.yml?label=Release)](https://github.com/gonzalocolina/Optiline/actions/workflows/release.yml)
 [![GitHub release](https://img.shields.io/github/v/release/gonzalocolina/Optiline?label=github%20release)](https://github.com/gonzalocolina/Optiline/releases/latest)
-[![Version](https://img.shields.io/badge/engine-v0.13.0--dev-blue)](CMakeLists.txt)
+[![Version](https://img.shields.io/badge/engine-v0.14.0--dev-blue)](CMakeLists.txt)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=c%2B%2B)](CMakeLists.txt)
 [![CMake](https://img.shields.io/badge/CMake-%E2%89%A53.16-064F8C?logo=cmake)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.10-3776AB?logo=python&logoColor=white)](train)
@@ -30,7 +30,7 @@
 
 - **What it is:** A high-performance chess engine written in C++20 (bitboards, PVS search, SIMD NNUE evaluation with AVX2 kernels), coupled with a complete Python and GPU/bullet pipeline that generates self-play data, trains, quantizes, and promotes neural networks.
 - **Strength:** **~3100 ± 35 Elo** on Stockfish 18's `UCI_Elo` scale at 100 ms/move. Outscores Stockfish limited to Elo 2900 by **+125 ± 43 Elo** ([evidence dossier](experiments/20261114_simple1024_test80_elo/report.md)).
-- **Validation:** 94 GoogleTest unit test cases, 170+ Python contract and pipeline tests, a 4-target CI matrix with ASan/UBSan/TSan sanitizers, and rigorous full-game SPRT matches before any network or parameter change is promoted. 110+ reproducible experiment reports live under [`experiments/`](experiments).
+- **Validation:** 109 GoogleTest unit test cases, 170+ Python contract and pipeline tests, a 4-target CI matrix with ASan/UBSan/TSan sanitizers, and rigorous full-game SPRT matches before any network or parameter change is promoted. 110+ reproducible experiment reports live under [`experiments/`](experiments).
 - **Naming convention:** *Optiline* is the project and repository; the engine binary built from source identifies itself over the UCI protocol as **NSCE**.
 
 **Try it in one minute:** Download `nsce-0.12.0-windows-x86_64.zip` or the Linux AVX2 tarball from the [latest release](https://github.com/gonzalocolina/Optiline/releases/latest) and load `nsce` in any UCI GUI (Arena, Cute Chess, En Croissant). To play in the browser board shown above, build from source and run `./play.sh` (see [Play Against the Engine](#play-against-the-engine)).
@@ -78,7 +78,7 @@ The engine is engineered specifically for **constrained consumer hardware** (lap
 ### Release Status & Development Branch
 
 - **Current Published Release: [v0.12.0](https://github.com/gonzalocolina/Optiline/releases/tag/v0.12.0)** (~3100 ± 35 Elo on Stockfish 18's `UCI_Elo` scale at 100 ms/move; see [evidence](experiments/20261114_simple1024_test80_elo/report.md) and [`tools/release_strength.json`](tools/release_strength.json)). It bundles precompiled Linux AVX2 and Windows binaries with the `nsceper1_simple1024_test80` network.
-- **Current Development Tree: v0.13-dev** (`project(nsce VERSION 0.13.0)` in [`CMakeLists.txt`](CMakeLists.txt)). Beyond v0.12.0, this branch integrates an SPSA tuning round conducted directly on the promoted `simple1024` network ([`experiments/20261114_spsa_simple1024/`](experiments/20261114_spsa_simple1024/report.md), adding **+13.9 ± 5.7 Elo** at 50k nodes and **+7.0 ± 3.7 Elo** at 100 ms), quiet history indexed by threats, and static evaluation caching in the transposition table.
+- **Current Development Tree: v0.14-dev** (`project(nsce VERSION 0.14.0)` in [`CMakeLists.txt`](CMakeLists.txt)). v0.14 adds the engine side of the king-bucket networks: the `NSCEPER2` format, with king-bucketed, mirrored inputs and either the v0.12 head or a layered pairwise head; WASM SIMD128 kernels; and the bullet trainer graph. It is verified bit for bit against a Python reference on native, scalar and WASM builds ([`experiments/20261210_per2_kb_engine/`](experiments/20261210_per2_kb_engine/report.md)). No king-bucket net is trained yet, so the promoted network is still `simple1024`. v0.13 (the version the web board runs) integrates an SPSA tuning round conducted directly on the promoted `simple1024` network ([`experiments/20261114_spsa_simple1024/`](experiments/20261114_spsa_simple1024/report.md), adding **+13.9 ± 5.7 Elo** at 50k nodes and **+7.0 ± 3.7 Elo** at 100 ms), quiet history indexed by threats, and static evaluation caching in the transposition table.
 - **Current Promoted Baseline** ([`tools/configs/baseline.uci`](tools/configs/baseline.uci)): The `nsceper1_simple1024_test80` network — a dual-perspective (768→1024)×2 squared SCReLU topology feeding 8 material output buckets, trained on 8.0 G public Stockfish binpack positions (`linrock/test80-2024`). Classical extras are disabled (`UseExtras false`) for this network, letting the neural evaluator guide the search unperturbed.
 
 ---
@@ -89,7 +89,7 @@ The engine is engineered specifically for **constrained consumer hardware** (lap
 - **Evidence-Driven Promotion, Not Vibes:** Networks and search parameters are never promoted on validation loss or short test games. Promotion requires an accepted full-game fastchess SPRT match against the active baseline, an extras contract check, and hash-locked artifacts verified by [`tools/promotion_gate.py`](tools/promotion_gate.py).
 - **Rigorous Measurement Culture:** 110+ dated experiment dossiers under [`experiments/`](experiments), each containing an immutable `manifest.json` (engine SHA-256, opening book hash, seed, concurrency) and a detailed `report.md`. Reference Stockfish binaries (SF17, SF18, SF19, dev) are pinned by cryptographic hash via [`tools/freeze_targets.py`](tools/freeze_targets.py).
 - **Honest Scope & Transparency:** The engine's ceiling is published openly, including matches against unlimited-strength Stockfish that it cannot yet win.
-- **Defense in Depth:** 94 GoogleTest unit test cases, 170+ Python contract tests, UCI smoke matches, benchmark regression tests, and a 4-configuration CI matrix (Release, ASan+UBSan, TSan, and Telemetry Stats).
+- **Defense in Depth:** 109 GoogleTest unit test cases, 170+ Python contract tests, UCI smoke matches, benchmark regression tests, and a 4-configuration CI matrix (Release, ASan+UBSan, TSan, and Telemetry Stats).
 
 ---
 
@@ -128,6 +128,7 @@ flowchart LR
 | `NSCEHFKP` | 16 king buckets × 768 | HalfKA-lite architecture with dual accumulators. |
 | `NSCEKAT1` | 32 mirrored king buckets × 768 + 12-dim threat residual | King-relative HalfKA-hm research path. |
 | `NSCEPER1` | Dual-perspective bullet networks: **Simple** ((768→N)×2 squared SCReLU → optional 8 material buckets, N ≤ 1024), **HL** ((768→512)×2 → 32 → 1), or **MLP** | **Promoted baseline format** (`simple1024`, 8 material buckets, ~3100 Elo). Evaluated using high-throughput 16-bit AVX2 kernels without int64 promotion. |
+| `NSCEPER2` | King-bucketed, horizontally mirrored inputs (768 × 1–32 buckets, bullet `ChessBucketsMirrored`), N ≤ 2048. **Simple** head ((768·B→N)×2 SCReLU → 8 material buckets) or **layered** head ((768·B→N)×2 pairwise CReLU → 16 → 32 → 1, 8 material buckets) | In development, no trained net yet ([`experiments/20261210_per2_kb_engine/`](experiments/20261210_per2_kb_engine/report.md)). Per-thread refresh cache for king moves, sparse int8 first layer, AVX2 / WASM SIMD128 / scalar kernels that match a Python reference bit for bit. |
 
 Two auxiliary learned models integrate directly into the searcher: a compact **policy network** ([`policy.cpp`](engine/src/policy.cpp)) for move ordering, and a linear **search controller** ([`controller.cpp`](engine/src/controller.cpp)) fitted from LMR telemetry to adjust reduction budgets dynamically.
 
@@ -193,6 +194,8 @@ optiline/
 │   ├── spsa_nodes.py           # SPSA parameter tuner (fixed-node or fixed-time paired games)
 │   ├── fetch_test80.sh         # Downloader & SHA-256 verifier for public Stockfish binpack datasets
 │   ├── pack_nsceper1.py        # Quantizes and packs bullet checkpoints into NSCEPER1 binaries
+│   ├── pack_nsceper2.py        # Packs king-bucketed bullet checkpoints into NSCEPER2 (or random nets of a shape)
+│   ├── per2_ref.py             # Bit-exact Python reference of NSCEPER2, checked against the engine over UCI
 │   ├── freeze_targets.py       # Pins engine and reference Stockfish binaries by SHA-256
 │   ├── play.py / play.sh       # Local web board server (127.0.0.1:8765) and interactive ASCII CLI
 │   ├── configs/                # Pinned UCI configuration profiles (baseline.uci, baseline_768.uci, …)
@@ -229,7 +232,7 @@ cmake --build build -j"$(nproc)"
 
 The build produces the following executables in `build/`:
 - `build/nsce`: The main UCI chess engine.
-- `build/nsce_tests`: GoogleTest executable (94 test cases).
+- `build/nsce_tests`: GoogleTest executable (109 test cases).
 - `build/nsce_bench`, `build/nsce_bench_nnue`, `build/nsce_bench_components`: Performance benchmarks.
 - `build/nsce_datagen`: High-throughput self-play data generator in bulletformat.
 
@@ -268,7 +271,7 @@ To play in external GUIs (e.g. Arena, Cute Chess, En Croissant, Banksia), add `b
 ```text
 $ ./build/nsce
 uci
-id name NSCE 0.13.0
+id name NSCE 0.14.0
 id author Gonzalo
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
@@ -406,7 +409,7 @@ ctest --test-dir build --output-on-failure
 
 | Test Target | Scope | What It Validates |
 | --- | --- | --- |
-| `nsce_tests` | GoogleTest (94 test cases) | Move generation (perft startpos & Kiwipete); FEN round-tripping; evasion legality; incremental NNUE accumulators vs. full refresh across moves and undos for **all four network formats**; mate-in-N search; Lazy-SMP mate preservation; TT clustering and static eval caching; SEE correctness; and thread-independent datagen determinism. |
+| `nsce_tests` | GoogleTest (109 test cases) | Move generation (perft startpos & Kiwipete); FEN round-tripping; evasion legality; incremental NNUE accumulators vs. full refresh across moves and undos for **all five network formats** (NSCEPER2 against a bullet-view reference through random games with castling, en passant, promotions and king-bucket crossings); mate-in-N search; Lazy-SMP mate preservation; TT clustering and static eval caching; SEE correctness; and thread-independent datagen determinism. |
 | `PythonExperimentTests` | `tools/tests/` (119 test cases) | Match runner contracts, SPRT parsing, release packaging, and gating mechanics. |
 | `PythonTrainTests` | `train/tests/` (55 test cases) | Data generation formats, bullet parsing, trainer math, and export contracts. |
 | `UciSmoke` | Integration | End-to-end full game execution over the standard UCI protocol. |
@@ -436,7 +439,7 @@ The latest published release is **[NSCE 0.12.0](https://github.com/gonzalocolina
 
 The release workflow is automated via [`.github/workflows/release.yml`](.github/workflows/release.yml):
 1. `project(nsce VERSION X.Y.Z)` in [`CMakeLists.txt`](CMakeLists.txt) is the single source of truth for the engine's identity string.
-2. Pushing a matching git tag (`v0.13.0`) triggers cross-compilation of portable Linux AVX2 and Windows binaries, runs unit tests, verifies the UCI banner, and publishes release artifacts accompanied by measured strength metrics from [`tools/release_strength.json`](tools/release_strength.json).
+2. Pushing a matching git tag (`v0.14.0`) triggers cross-compilation of portable Linux AVX2 and Windows binaries, runs unit tests, verifies the UCI banner, and publishes release artifacts accompanied by measured strength metrics from [`tools/release_strength.json`](tools/release_strength.json).
 
 To generate release archives locally:
 
@@ -473,7 +476,7 @@ Matches played at **100 ms/move** with 1 search thread, `Hash 16`, full games wi
 - **Precision:** The quantized C++ forward pass reproduces the integer reference with zero divergence across 2,000 test positions, remaining within 1.02 centipawns of the unquantized float network.
 - **Metrics & Reports:** [Architecture probes](experiments/20261113_net_shape_probes/report.md) · [Training run](experiments/20261113_simple1024_test80/report.md) · [Metrics JSON](nets/nsceper1_simple1024_test80.metrics.json).
 
-### Subsequent Search Tuning on Master (v0.13-dev)
+### Subsequent Search Tuning on Master (v0.13)
 
 Following the promotion of `simple1024`, a dedicated 48-parameter SPSA tuning round was run directly on the new network ([`experiments/20261114_spsa_simple1024/`](experiments/20261114_spsa_simple1024/report.md)). Moving twelve key search constants (futility divisors, LMR quiet reductions, history bonuses) along the SPSA vector accepted the SPRT [0, 5] gate at 50k nodes (**+13.9 ± 5.7 Elo**) and at 100 ms/move (**+7.0 ± 3.7 Elo** over 4,098 games), further widening NSCE's playing strength in this development tree.
 

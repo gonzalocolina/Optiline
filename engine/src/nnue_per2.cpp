@@ -1,0 +1,624 @@
+// NSCEPER2: king-bucketed, horizontally mirrored dual-perspective nets.
+//
+// File layout (little-endian), written by tools/pack_nsceper2.py:
+//   magic[8] = NSCEPER2
+//   i32 version=1 arch ft in_buckets out_buckets l2 l3 qa qb scale pair_shift
+//   u8  layout[32]                     bullet ChessBucketsMirrored layout
+//   i16 w0[in_buckets * 768][ft]       feature transformer, QA
+//   i16 b0[ft]                         QA
+//   arch 0 (simple, v2):
+//     i16 w1[out_buckets][2 * ft]      QB, stm half first
+//     i32 b1[out_buckets]              QA * QB
+//   arch 1 (layered, v3), l2 = 16, l3 = 32:
+//     i8  l1w[out_buckets][l2][ft]     QB, input = pairwise CReLU (stm half, ntm half)
+//     f32 l1b[out_buckets][l2]
+//     f32 l2w[out_buckets][l3][l2]
+//     f32 l2b[out_buckets][l3]
+//     f32 l3w[out_buckets][l3]
+//     f32 l3b[out_buckets]
+//
+// The feature transformer and its updates are integer and exact. In the
+// layered head, the pairwise product is (a * b) >> pair_shift, rounded to
+// nearest, with a and b clamped to [0, qa], so qa = 255 and shift 9 give u8
+// inputs in [0, 127];
+// the first layer is a sparse int8 dot product over the non-zero inputs, and
+// everything after it is float32 in a fixed order (this file is compiled
+// with -ffp-contract=off), so tools/per2_ref.py can reproduce it bit for bit.
+
+#include "nsce/board.hpp"
+#include "nsce/nnue.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
+namespace nsce {
+namespace {
+
+constexpr int kL2 = NnueNet::kPer2L2;
+constexpr int kL3 = NnueNet::kPer2L3;
+static_assert(kL2 == 16, "the sparse kernel writes 16 outputs");
+
+// ---------------------------------------------------------------------------
+// Accumulator kernels. n is a multiple of 64. Wrapping int16 arithmetic is
+// associative, so any order of adds and subtracts (incremental, cached
+// refresh, full refresh) lands on the same accumulator.
+
+#if defined(__AVX2__)
+// add_col and sub_col also run on refresh-cache entries, which live in a
+// std::vector, so they do not assume 32-byte alignment.
+inline void add_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; i += 16) {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc + i));
+    const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + i), _mm256_add_epi16(a, c));
+  }
+}
+inline void sub_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; i += 16) {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc + i));
+    const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc + i), _mm256_sub_epi16(a, c));
+  }
+}
+inline void add2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  for (int i = 0; i < n; i += 16) {
+    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(aw + i));
+    const __m256i b = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab + i));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(aw + i),
+                       _mm256_add_epi16(w, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cw + i))));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(ab + i),
+                       _mm256_add_epi16(b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cb + i))));
+  }
+}
+inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  for (int i = 0; i < n; i += 16) {
+    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(aw + i));
+    const __m256i b = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab + i));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(aw + i),
+                       _mm256_sub_epi16(w, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cw + i))));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(ab + i),
+                       _mm256_sub_epi16(b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cb + i))));
+  }
+}
+#elif defined(__wasm_simd128__)
+inline void add_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; i += 8)
+    wasm_v128_store(acc + i, wasm_i16x8_add(wasm_v128_load(acc + i), wasm_v128_load(col + i)));
+}
+inline void sub_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; i += 8)
+    wasm_v128_store(acc + i, wasm_i16x8_sub(wasm_v128_load(acc + i), wasm_v128_load(col + i)));
+}
+inline void add2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  for (int i = 0; i < n; i += 8) {
+    wasm_v128_store(aw + i, wasm_i16x8_add(wasm_v128_load(aw + i), wasm_v128_load(cw + i)));
+    wasm_v128_store(ab + i, wasm_i16x8_add(wasm_v128_load(ab + i), wasm_v128_load(cb + i)));
+  }
+}
+inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  for (int i = 0; i < n; i += 8) {
+    wasm_v128_store(aw + i, wasm_i16x8_sub(wasm_v128_load(aw + i), wasm_v128_load(cw + i)));
+    wasm_v128_store(ab + i, wasm_i16x8_sub(wasm_v128_load(ab + i), wasm_v128_load(cb + i)));
+  }
+}
+#else
+inline int16_t wrap16(int v) { return static_cast<int16_t>(static_cast<uint16_t>(v)); }
+inline void add_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; ++i) acc[i] = wrap16(acc[i] + col[i]);
+}
+inline void sub_col(int16_t* acc, const int16_t* col, int n) {
+  for (int i = 0; i < n; ++i) acc[i] = wrap16(acc[i] - col[i]);
+}
+inline void add2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  add_col(aw, cw, n);
+  add_col(ab, cb, n);
+}
+inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
+  sub_col(aw, cw, n);
+  sub_col(ab, cb, n);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Simple head: sum of clamp(x, 0, qa)^2 * w. Same bound as PER1: with
+// qa <= 255 and |w| <= 127 a 32-bit lane takes at most 1024 inputs, so the
+// SIMD path walks the accumulator in blocks of 1024.
+
+int64_t screlu_dot_scalar(const int16_t* acc, const int16_t* w, int n, int qa) {
+  int64_t sum = 0;
+  for (int i = 0; i < n; ++i) {
+    const int64_t x = std::clamp(static_cast<int>(acc[i]), 0, qa);
+    sum += x * x * w[i];
+  }
+  return sum;
+}
+
+#if defined(__AVX2__)
+int64_t screlu_dot_block(const int16_t* acc, const int16_t* w, int n, int qa) {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i vqa = _mm256_set1_epi16(static_cast<int16_t>(qa));
+  __m256i sum = zero;
+  for (int i = 0; i < n; i += 16) {
+    __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i));
+    x = _mm256_min_epi16(_mm256_max_epi16(x, zero), vqa);
+    const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
+    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_mullo_epi16(x, wv), x));
+  }
+  const __m256i lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum));
+  const __m256i hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum, 1));
+  const __m256i s = _mm256_add_epi64(lo, hi);
+  const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+  return _mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t)));
+}
+#elif defined(__wasm_simd128__)
+int64_t screlu_dot_block(const int16_t* acc, const int16_t* w, int n, int qa) {
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vqa = wasm_i16x8_splat(static_cast<int16_t>(qa));
+  v128_t sum = wasm_i32x4_splat(0);
+  for (int i = 0; i < n; i += 8) {
+    const v128_t x = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + i), zero), vqa);
+    sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(wasm_i16x8_mul(x, wasm_v128_load(w + i)), x));
+  }
+  return static_cast<int64_t>(wasm_i32x4_extract_lane(sum, 0)) + wasm_i32x4_extract_lane(sum, 1) +
+         static_cast<int64_t>(wasm_i32x4_extract_lane(sum, 2)) + wasm_i32x4_extract_lane(sum, 3);
+}
+#endif
+
+int64_t screlu_dot(const int16_t* acc, const int16_t* w, int n, int qa, bool fast) {
+#if defined(__AVX2__) || defined(__wasm_simd128__)
+  if (fast) {
+    int64_t sum = 0;
+    for (int i = 0; i < n; i += 1024) sum += screlu_dot_block(acc + i, w + i, std::min(1024, n - i), qa);
+    return sum;
+  }
+#else
+  (void)fast;
+#endif
+  return screlu_dot_scalar(acc, w, n, qa);
+}
+
+// ---------------------------------------------------------------------------
+// Layered head, step 1: pairwise CReLU.
+// out[i] = (clamp(a[i]) * clamp(a[i + half]) + 256) >> 9, the product over 512
+// rounded to nearest (floor would bias every input down by half a step and
+// roughly doubles the error against the float net). The loader only accepts
+// qa = 255 with shift 9, so out[i] <= 127.
+
+void pairwise_scalar(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  const int round = 1 << (shift - 1);
+  for (int i = 0; i < half; ++i) {
+    const int a = std::clamp(static_cast<int>(acc[i]), 0, qa);
+    const int b = std::clamp(static_cast<int>(acc[half + i]), 0, qa);
+    out[i] = static_cast<uint8_t>((a * b + round) >> shift);
+  }
+}
+
+#if defined(__AVX2__)
+void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  (void)shift;  // 9: mulhrs of (a << 6) and b is (a * 64 * b + 2^14) >> 15 = (a * b + 256) >> 9
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i vqa = _mm256_set1_epi16(static_cast<int16_t>(qa));
+  for (int i = 0; i < half; i += 32) {
+    const __m256i a0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i)), zero), vqa);
+    const __m256i a1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i + 16)), zero), vqa);
+    const __m256i b0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + half + i)), zero), vqa);
+    const __m256i b1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + half + i + 16)), zero), vqa);
+    const __m256i p0 = _mm256_mulhrs_epi16(_mm256_slli_epi16(a0, 6), b0);
+    const __m256i p1 = _mm256_mulhrs_epi16(_mm256_slli_epi16(a1, 6), b1);
+    // packus interleaves the 128-bit lanes; the permute puts them back in order.
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(out + i), packed);
+  }
+}
+#elif defined(__wasm_simd128__)
+void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  (void)shift;
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vqa = wasm_i16x8_splat(static_cast<int16_t>(qa));
+  for (int i = 0; i < half; i += 16) {
+    const v128_t a0 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + i), zero), vqa);
+    const v128_t a1 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + i + 8), zero), vqa);
+    const v128_t b0 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + half + i), zero), vqa);
+    const v128_t b1 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + half + i + 8), zero), vqa);
+    // q15mulr is (x * y + 2^14) >> 15, the same rounding as AVX2 mulhrs.
+    const v128_t p0 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(a0, 6), b0);
+    const v128_t p1 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(a1, 6), b1);
+    wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(p0, p1));
+  }
+}
+#else
+void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  pairwise_scalar(acc, out, half, qa, shift);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Layered head, step 2: sparse int8 first layer. in has n bytes (n % 64 == 0)
+// read as n / 4 chunks of four; w is [n / 4][16][4]. Only non-zero chunks
+// are visited. Two u8 * i8 products always fit int16 (2 * 127 * 128).
+
+void l1_sparse_scalar(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
+  for (int j = 0; j < kL2; ++j) out[j] = 0;
+  for (int c = 0; c < n / 4; ++c) {
+    const uint8_t* x = in + 4 * c;
+    if ((x[0] | x[1] | x[2] | x[3]) == 0) continue;
+    const int8_t* wc = w + static_cast<std::size_t>(c) * kL2 * 4;
+    for (int j = 0; j < kL2; ++j)
+      for (int k = 0; k < 4; ++k) out[j] += static_cast<int32_t>(x[k]) * wc[j * 4 + k];
+  }
+}
+
+#if defined(__AVX2__)
+void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
+  alignas(32) uint16_t nnz[NnueNet::kPer2MaxFt / 4];
+  int count = 0;
+  const __m256i zero = _mm256_setzero_si256();
+  for (int c = 0; c < n / 4; c += 8) {
+    const __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + 4 * c));
+    unsigned mask = ~static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)))) & 0xFFu;
+    while (mask) {
+      nnz[count++] = static_cast<uint16_t>(c + __builtin_ctz(mask));
+      mask &= mask - 1;
+    }
+  }
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256i s0 = zero;
+  __m256i s1 = zero;
+  for (int i = 0; i < count; ++i) {
+    const int c = nnz[i];
+    int32_t x;
+    std::memcpy(&x, in + 4 * c, 4);
+    const __m256i xv = _mm256_set1_epi32(x);
+    const int8_t* wc = w + static_cast<std::size_t>(c) * kL2 * 4;
+    const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc));
+    const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + 32));
+    s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w0), ones));
+    s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w1), ones));
+  }
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), s0);
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 8), s1);
+}
+#else
+void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) { l1_sparse_scalar(in, n, w, out); }
+#endif
+
+// The WASM kernel: inputs in pairs, int16 weights [n / 2][16][2]. A non-zero
+// pair costs four i32x4.dot_i16x8 (eight multiply-adds each) and nothing
+// else; pairs skip more zeros than chunks of four.
+#if defined(__wasm_simd128__)
+void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
+  alignas(16) uint16_t nnz[NnueNet::kPer2MaxFt / 2];
+  int count = 0;
+  const v128_t zero = wasm_i16x8_splat(0);
+  for (int p = 0; p < n / 2; p += 8) {
+    unsigned mask = wasm_i16x8_bitmask(wasm_i16x8_ne(wasm_v128_load(in + 2 * p), zero));
+    while (mask) {
+      nnz[count++] = static_cast<uint16_t>(p + __builtin_ctz(mask));
+      mask &= mask - 1;
+    }
+  }
+  v128_t s0 = wasm_i32x4_splat(0), s1 = s0, s2 = s0, s3 = s0;
+  for (int i = 0; i < count; ++i) {
+    const int p = nnz[i];
+    // i16 lanes x0 x1 x0 x1 ...
+    const v128_t xv = wasm_i32x4_splat(static_cast<int32_t>(in[2 * p]) | (static_cast<int32_t>(in[2 * p + 1]) << 16));
+    const int16_t* wp = w + static_cast<std::size_t>(p) * kL2 * 2;
+    s0 = wasm_i32x4_add(s0, wasm_i32x4_dot_i16x8(xv, wasm_v128_load(wp)));
+    s1 = wasm_i32x4_add(s1, wasm_i32x4_dot_i16x8(xv, wasm_v128_load(wp + 8)));
+    s2 = wasm_i32x4_add(s2, wasm_i32x4_dot_i16x8(xv, wasm_v128_load(wp + 16)));
+    s3 = wasm_i32x4_add(s3, wasm_i32x4_dot_i16x8(xv, wasm_v128_load(wp + 24)));
+  }
+  wasm_v128_store(out, s0);
+  wasm_v128_store(out + 4, s1);
+  wasm_v128_store(out + 8, s2);
+  wasm_v128_store(out + 12, s3);
+}
+#else
+void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
+  for (int j = 0; j < kL2; ++j) out[j] = 0;
+  for (int p = 0; p < n / 2; ++p) {
+    if ((in[2 * p] | in[2 * p + 1]) == 0) continue;
+    const int16_t* wp = w + static_cast<std::size_t>(p) * kL2 * 2;
+    for (int j = 0; j < kL2; ++j) out[j] += in[2 * p] * wp[2 * j] + in[2 * p + 1] * wp[2 * j + 1];
+  }
+}
+#endif
+
+// [n / 4][16][4] int8 -> [n / 2][16][2] int16, for l1_sparse_pairs.
+std::vector<int16_t> chunks_to_pairs(const int8_t* w, int n) {
+  std::vector<int16_t> out(static_cast<std::size_t>(n) * kL2);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < kL2; ++j)
+      out[(static_cast<std::size_t>(i / 2) * kL2 + j) * 2 + i % 2] = w[(static_cast<std::size_t>(i / 4) * kL2 + j) * 4 + i % 4];
+  return out;
+}
+
+template <typename T>
+bool read_vec(std::ifstream& in, std::vector<T>& v, std::size_t n) {
+  v.resize(n);
+  in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T)));
+  return static_cast<bool>(in);
+}
+
+}  // namespace
+
+std::array<uint8_t, 64> per2_expand_layout(const std::array<uint8_t, 32>& layout) {
+  static constexpr int kFold[8] = {0, 1, 2, 3, 3, 2, 1, 0};
+  std::array<uint8_t, 64> expanded{};
+  for (int sq = 0; sq < 64; ++sq) expanded[sq] = layout[(sq / 8) * 4 + kFold[sq % 8]];
+  return expanded;
+}
+
+bool Nnue::load_per2(std::ifstream& in, const std::string& path) {
+  int32_t h[11]{};
+  in.read(reinterpret_cast<char*>(h), sizeof(h));
+  std::array<uint8_t, 32> layout{};
+  in.read(reinterpret_cast<char*>(layout.data()), 32);
+  if (!in) return false;
+  const int version = h[0], arch = h[1], ft = h[2], in_buckets = h[3], out_buckets = h[4];
+  const int l2 = h[5], l3 = h[6], qa = h[7], qb = h[8], scale = h[9], shift = h[10];
+  if (version != 1 || (arch != 0 && arch != 1)) return false;
+  if (ft < 64 || ft > NnueNet::kPer2MaxFt || ft % 64 != 0) return false;
+  if (in_buckets < 1 || in_buckets > NnueNet::kPer2MaxInBuckets) return false;
+  if (out_buckets != 1 && out_buckets != NnueNet::kPer1Buckets) return false;
+  if (qa <= 0 || qb <= 0 || scale <= 0) return false;
+  int max_bucket = 0;
+  for (const uint8_t b : layout) max_bucket = std::max<int>(max_bucket, b);
+  if (max_bucket + 1 != in_buckets) return false;
+  const bool layered = arch == 1;
+  if (layered) {
+    // The SIMD pairwise kernels compute ((a << 6) * b + 2^14) >> 15, and the
+    // u8 result must stay <= 127 for maddubs.
+    if (l2 != kL2 || l3 != kL3 || qa != 255 || shift != 9) return false;
+  } else if (l2 != 0 || l3 != 0 || shift != 0 || qa > 32767) {
+    return false;
+  }
+
+  const uintmax_t ftu = static_cast<uintmax_t>(ft);
+  const uintmax_t obu = static_cast<uintmax_t>(out_buckets);
+  uintmax_t expected = 8 + sizeof(h) + 32 + static_cast<uintmax_t>(in_buckets) * NnueNet::kFeatures * ftu * 2 +
+                       ftu * 2;
+  expected += layered ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * kL2 * 4 + obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
+                      : obu * 2 * ftu * 2 + obu * 4;
+  std::error_code size_error;
+  const uintmax_t file_size = std::filesystem::file_size(path, size_error);
+  if (size_error || file_size != expected) return false;
+
+  NnueNet next{};
+  next.per1 = true;
+  next.per2 = true;
+  next.per2_layered = layered;
+  next.per1_ft = ft;
+  next.per1_qa = qa;
+  next.per1_qb = qb;
+  next.per1_scale = scale;
+  next.per1_out_buckets = out_buckets;
+  next.per2_in_buckets = in_buckets;
+  next.per2_pair_shift = shift;
+  next.per2_layout = layout;
+  next.per2_bucket = per2_expand_layout(layout);
+  if (!read_vec(in, next.per2_w0, static_cast<std::size_t>(in_buckets) * NnueNet::kFeatures * ft)) return false;
+  in.read(reinterpret_cast<char*>(next.per1_b0.data()), static_cast<std::streamsize>(ft * 2));
+  if (!in) return false;
+  if (!layered) {
+    if (!read_vec(in, next.per1_simple_w1, static_cast<std::size_t>(out_buckets) * 2 * ft)) return false;
+    in.read(reinterpret_cast<char*>(next.per1_simple_b1.data()), out_buckets * 4);
+    if (!in) return false;
+    next.per1_fast = qa <= 255 && std::all_of(next.per1_simple_w1.begin(), next.per1_simple_w1.end(),
+                                              [](int16_t w) { return w >= -127 && w <= 127; });
+  } else {
+    std::vector<int8_t> l1w_file;
+    std::vector<float> l2w_file;
+    if (!read_vec(in, l1w_file, static_cast<std::size_t>(out_buckets) * kL2 * ft) ||
+        !read_vec(in, next.per2_l1b, static_cast<std::size_t>(out_buckets) * kL2) ||
+        !read_vec(in, l2w_file, static_cast<std::size_t>(out_buckets) * kL3 * kL2) ||
+        !read_vec(in, next.per2_l2b, static_cast<std::size_t>(out_buckets) * kL3) ||
+        !read_vec(in, next.per2_l3w, static_cast<std::size_t>(out_buckets) * kL3) ||
+        !read_vec(in, next.per2_l3b, static_cast<std::size_t>(out_buckets)))
+      return false;
+    // [bucket][output][input] -> [bucket][input / 4][output][input % 4]
+    next.per2_l1w.resize(l1w_file.size());
+    for (int b = 0; b < out_buckets; ++b)
+      for (int j = 0; j < kL2; ++j)
+        for (int i = 0; i < ft; ++i)
+          next.per2_l1w[((static_cast<std::size_t>(b) * (ft / 4) + i / 4) * kL2 + j) * 4 + i % 4] =
+              l1w_file[(static_cast<std::size_t>(b) * kL2 + j) * ft + i];
+    // [bucket][output][input] -> [bucket][input][output]
+    next.per2_l2w.resize(l2w_file.size());
+    for (int b = 0; b < out_buckets; ++b)
+      for (int k = 0; k < kL3; ++k)
+        for (int j = 0; j < kL2; ++j)
+          next.per2_l2w[(static_cast<std::size_t>(b) * kL2 + j) * kL3 + k] =
+              l2w_file[(static_cast<std::size_t>(b) * kL3 + k) * kL2 + j];
+#if defined(__wasm_simd128__)
+    next.per2_l1w16.reserve(next.per2_l1w.size());
+    for (int b = 0; b < out_buckets; ++b) {
+      const auto pairs = chunks_to_pairs(next.per2_l1w.data() + static_cast<std::size_t>(b) * ft * kL2, ft);
+      next.per2_l1w16.insert(next.per2_l1w16.end(), pairs.begin(), pairs.end());
+    }
+#endif
+    next.per2_l1_dequant = static_cast<float>(static_cast<double>(1 << shift) /
+                                              (static_cast<double>(qa) * qa * qb));
+  }
+  next.loaded = true;
+  net_ = std::move(next);
+  set_enabled(enabled_);
+  return true;
+}
+
+void Nnue::per2_set_king(NnueAccumulator& acc, Color perspective, Square king) const {
+  const int oriented = perspective == WHITE ? static_cast<int>(king) : (static_cast<int>(king) ^ 56);
+  acc.king_bucket[perspective] = net_.per2_bucket[oriented];
+  acc.mirror[perspective] = static_cast<uint8_t>(per2_mirror(perspective, king));
+}
+
+void Nnue::per2_add(NnueAccumulator& acc, Piece pc, Square sq) const {
+  ++acc.piece_count;
+  const int ft = net_.per1_ft;
+  const int16_t* w0 = net_.per2_w0.data();
+  const int fw = per2_feature(WHITE, acc.king_bucket[WHITE], acc.mirror[WHITE], pc, sq);
+  const int fb = per2_feature(BLACK, acc.king_bucket[BLACK], acc.mirror[BLACK], pc, sq);
+  add2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), w0 + static_cast<std::size_t>(fw) * ft,
+       w0 + static_cast<std::size_t>(fb) * ft, ft);
+}
+
+void Nnue::per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const {
+  if (acc.piece_count) --acc.piece_count;
+  const int ft = net_.per1_ft;
+  const int16_t* w0 = net_.per2_w0.data();
+  const int fw = per2_feature(WHITE, acc.king_bucket[WHITE], acc.mirror[WHITE], pc, sq);
+  const int fb = per2_feature(BLACK, acc.king_bucket[BLACK], acc.mirror[BLACK], pc, sq);
+  sub2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), w0 + static_cast<std::size_t>(fw) * ft,
+       w0 + static_cast<std::size_t>(fb) * ft, ft);
+}
+
+void Nnue::per2_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from, Square to) const {
+  const Color us = color_of(king);
+  const Color them = ~us;
+  const int ft = net_.per1_ft;
+  const int16_t* w0 = net_.per2_w0.data();
+  auto column = [&](Color p, Square sq) {
+    return w0 + static_cast<std::size_t>(per2_feature(p, acc.king_bucket[p], acc.mirror[p], king, sq)) * ft;
+  };
+  // For the other side this king is an ordinary piece.
+  sub_col(acc.per1[them].data(), column(them, from), ft);
+  add_col(acc.per1[them].data(), column(them, to), ft);
+  const int oriented = us == WHITE ? static_cast<int>(to) : (static_cast<int>(to) ^ 56);
+  if (net_.per2_bucket[oriented] == acc.king_bucket[us] &&
+      static_cast<uint8_t>(per2_mirror(us, to)) == acc.mirror[us]) {
+    sub_col(acc.per1[us].data(), column(us, from), ft);
+    add_col(acc.per1[us].data(), column(us, to), ft);
+    return;
+  }
+  per2_refresh_perspective(pos, acc, us);
+}
+
+void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, Color perspective) const {
+  per2_set_king(acc, perspective, pos.king_square(perspective));
+  const int ft = net_.per1_ft;
+  const int buckets = net_.per2_in_buckets;
+  NnueRefreshCache& cache = pos.nnue_cache();
+  const int slots = 2 * buckets * 2;
+  if (cache.serial != net_.serial || cache.ft != ft || cache.slots != slots) {
+    cache.serial = net_.serial;
+    cache.ft = ft;
+    cache.slots = slots;
+    cache.acc.resize(static_cast<std::size_t>(slots) * ft);
+    for (int s = 0; s < slots; ++s)
+      std::copy(net_.per1_b0.begin(), net_.per1_b0.begin() + ft, cache.acc.begin() + static_cast<std::ptrdiff_t>(s) * ft);
+    cache.pieces.assign(slots, std::array<Bitboard, 12>{});
+  }
+  const int bucket = acc.king_bucket[perspective];
+  const int mirror = acc.mirror[perspective];
+  const int slot = (static_cast<int>(perspective) * buckets + bucket) * 2 + (mirror ? 1 : 0);
+  int16_t* entry = cache.acc.data() + static_cast<std::size_t>(slot) * ft;
+  auto& seen = cache.pieces[slot];
+  const int16_t* w0 = net_.per2_w0.data();
+  for (int c = WHITE; c <= BLACK; ++c) {
+    for (int pt = PAWN; pt <= KING; ++pt) {
+      const Piece pc = make_piece(static_cast<Color>(c), static_cast<PieceType>(pt));
+      const Bitboard now = pos.pieces(static_cast<Color>(c), static_cast<PieceType>(pt));
+      Bitboard added = now & ~seen[pc];
+      Bitboard removed = seen[pc] & ~now;
+      seen[pc] = now;
+      while (added) {
+        const Square sq = pop_lsb(added);
+        add_col(entry, w0 + static_cast<std::size_t>(per2_feature(perspective, bucket, mirror, pc, sq)) * ft, ft);
+      }
+      while (removed) {
+        const Square sq = pop_lsb(removed);
+        sub_col(entry, w0 + static_cast<std::size_t>(per2_feature(perspective, bucket, mirror, pc, sq)) * ft, ft);
+      }
+    }
+  }
+  std::memcpy(acc.per1[perspective].data(), entry, static_cast<std::size_t>(ft) * sizeof(int16_t));
+}
+
+void Nnue::per2_refresh(const Position& pos, NnueAccumulator& acc) const {
+  acc.threats_valid = false;
+  acc.piece_count = static_cast<uint8_t>(popcount(pos.occupied()));
+  per2_refresh_perspective(pos, acc, WHITE);
+  per2_refresh_perspective(pos, acc, BLACK);
+}
+
+int Nnue::per2_evaluate(const NnueAccumulator& acc, Color stm) const {
+  const int ft = net_.per1_ft;
+  const int qa = net_.per1_qa;
+  const int bucket = net_.per1_out_buckets > 1 ? per1_output_bucket(acc.piece_count) : 0;
+  if (!net_.per2_layered) {
+    const int qb = net_.per1_qb;
+    const int16_t* w1 = net_.per1_simple_w1.data() + static_cast<std::size_t>(bucket) * (2 * ft);
+    int64_t sum = screlu_dot(acc.per1[stm].data(), w1, ft, qa, net_.per1_fast) +
+                  screlu_dot(acc.per1[~stm].data(), w1 + ft, ft, qa, net_.per1_fast);
+    sum /= qa;
+    sum += net_.per1_simple_b1[bucket];
+    return static_cast<int>(sum * net_.per1_scale / (static_cast<int64_t>(qa) * qb));
+  }
+  const int half = ft / 2;
+  const int shift = net_.per2_pair_shift;
+  alignas(64) uint8_t act[NnueNet::kPer2MaxFt];
+  pairwise(acc.per1[stm].data(), act, half, qa, shift);
+  pairwise(acc.per1[~stm].data(), act + half, half, qa, shift);
+  alignas(32) int32_t l1[kL2];
+#if defined(__wasm_simd128__)
+  l1_sparse_pairs(act, ft, net_.per2_l1w16.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
+#else
+  l1_sparse(act, ft, net_.per2_l1w.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
+#endif
+
+  const float dequant = net_.per2_l1_dequant;
+  const float* l1b = net_.per2_l1b.data() + bucket * kL2;
+  float h1[kL2];
+  for (int j = 0; j < kL2; ++j) {
+    const float x = std::clamp(static_cast<float>(l1[j]) * dequant + l1b[j], 0.0f, 1.0f);
+    h1[j] = x * x;
+  }
+  float h2[kL3];
+  const float* l2b = net_.per2_l2b.data() + bucket * kL3;
+  const float* l2w = net_.per2_l2w.data() + static_cast<std::size_t>(bucket) * kL2 * kL3;
+  for (int k = 0; k < kL3; ++k) h2[k] = l2b[k];
+  for (int j = 0; j < kL2; ++j)
+    for (int k = 0; k < kL3; ++k) h2[k] += l2w[j * kL3 + k] * h1[j];
+  for (int k = 0; k < kL3; ++k) {
+    const float x = std::clamp(h2[k], 0.0f, 1.0f);
+    h2[k] = x * x;
+  }
+  const float* l3w = net_.per2_l3w.data() + bucket * kL3;
+  float out = net_.per2_l3b[bucket];
+  for (int k = 0; k < kL3; ++k) out += l3w[k] * h2[k];
+  return static_cast<int>(out * static_cast<float>(net_.per1_scale));
+}
+
+// Test hook: the scalar kernels, so tests can check the SIMD ones against them.
+namespace per2_detail {
+void pairwise_reference(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  pairwise_scalar(acc, out, half, qa, shift);
+}
+void pairwise_fast(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
+  pairwise(acc, out, half, qa, shift);
+}
+void l1_reference(const uint8_t* in, int n, const int8_t* w, int32_t* out) { l1_sparse_scalar(in, n, w, out); }
+void l1_fast(const uint8_t* in, int n, const int8_t* w, int32_t* out) { l1_sparse(in, n, w, out); }
+void l1_pairs(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
+  const auto w16 = chunks_to_pairs(w, n);
+  l1_sparse_pairs(in, n, w16.data(), out);
+}
+int64_t screlu_reference(const int16_t* acc, const int16_t* w, int n, int qa) {
+  return screlu_dot_scalar(acc, w, n, qa);
+}
+int64_t screlu_fast(const int16_t* acc, const int16_t* w, int n, int qa) { return screlu_dot(acc, w, n, qa, true); }
+}  // namespace per2_detail
+
+}  // namespace nsce

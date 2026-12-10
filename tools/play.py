@@ -507,7 +507,7 @@ PLAY_HTML = r"""<!DOCTYPE html>
 <body>
 <main>
   <div class="top">
-    <h1 id="title">Optiline v0.13</h1>
+    <h1 id="title">Optiline v0.14</h1>
     <p class="eval" id="meta"></p>
   </div>
   <div class="stage">
@@ -610,7 +610,7 @@ function render() {
     lab.textContent = 'abcdefgh'[file];
     boardEl.appendChild(lab);
   }
-  document.getElementById('title').textContent = 'Optiline v0.13';
+  document.getElementById('title').textContent = 'Optiline v0.14';
   document.getElementById('msg').textContent = thinking
     ? 'Optiline is thinking…'
     : ((state && state.message) || '');

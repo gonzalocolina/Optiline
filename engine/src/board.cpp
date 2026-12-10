@@ -133,8 +133,7 @@ void Position::move_piece(Square from, Square to) {
   nnue_acc_.threats_valid = false;
   Piece pc = board_[from];
   const PieceType pt = type_of(pc);
-  bool refresh_halfkp =
-      nnue_ && nnue_->uses_king_buckets() && pt == KING;
+  const bool refresh_halfkp = nnue_ && nnue_->king_moves_refresh() && pt == KING;
   if (nnue_live_ && nnue_ && nnue_->is_enabled() && !refresh_halfkp) {
     nnue_->remove_piece(nnue_acc_, pc, from);
     nnue_->add_piece(nnue_acc_, pc, to);
@@ -149,7 +148,7 @@ void Position::move_piece(Square from, Square to) {
   occupied_ ^= from_to;
   board_[to] = pc;
   board_[from] = NO_PIECE;
-  if (refresh_halfkp) nnue_->update_king_move(nnue_acc_, *this, pc, from, to);
+  if (refresh_halfkp && nnue_live_ && nnue_->is_enabled()) nnue_->update_king_move(nnue_acc_, *this, pc, from, to);
 }
 
 void Position::set_nnue(Nnue* nnue) {

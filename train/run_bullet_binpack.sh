@@ -5,7 +5,10 @@
 #
 #   NSCE_GRAPH        simple (default): (768→FT)×2 → 1, 8 output buckets
 #                     hl: (768→512)×2 → 32 → 1
-#   NSCE_FT           accumulator width of the simple graph (default 768)
+#                     kb: king-bucketed NSCEPER2 (train/bullet_nsce_kb_binpack.rs),
+#                         NSCE_ARCH layered (v3, default) or simple (v2),
+#                         NSCE_LAYOUT kb1/kb4/kb8/kb10/kb16 (default kb4)
+#   NSCE_FT           accumulator width (default 768; 1536 for kb)
 #   NSCE_BINPACKS     comma separated; default every train/data/sfbinpack/*.binpack
 #                     (bash tools/fetch_test80.sh downloads them)
 #   NSCE_RUN          run name (default <graph><ft>_binpack)
@@ -34,13 +37,18 @@ if [[ "$GRAPH" == simple ]]; then
   TRAIN_SRC="$ROOT/train/bullet_nsce_simple_binpack.rs"
   RUN="${NSCE_RUN:-simple${NSCE_FT}_binpack}"
   PACK_FLAGS=(--simple --buckets 8 --hidden "$NSCE_FT")
+elif [[ "$GRAPH" == kb ]]; then
+  export NSCE_FT="${NSCE_FT:-1536}" NSCE_ARCH="${NSCE_ARCH:-layered}" NSCE_LAYOUT="${NSCE_LAYOUT:-kb4}"
+  EXAMPLE=nsce_kb_binpack
+  TRAIN_SRC="$ROOT/train/bullet_nsce_kb_binpack.rs"
+  RUN="${NSCE_RUN:-kb_${NSCE_ARCH}${NSCE_FT}_${NSCE_LAYOUT}}"
 elif [[ "$GRAPH" == hl ]]; then
   EXAMPLE=nsce_binpack
   TRAIN_SRC="$ROOT/train/bullet_nsce_hl_binpack.rs"
   RUN="${NSCE_RUN:-hl_binpack}"
   PACK_FLAGS=(--hl)
 else
-  echo "NSCE_GRAPH must be simple or hl, not $GRAPH" >&2
+  echo "NSCE_GRAPH must be simple, hl or kb, not $GRAPH" >&2
   exit 1
 fi
 
@@ -189,10 +197,21 @@ if [[ -z "$ckpt" || ! -f "$ckpt/quantised.bin" ]]; then
   echo "no quantised.bin under $NSCE_CHECKPOINT_DIR" >&2
   exit 1
 fi
-NET_REL="${NSCE_PACK_REL:-nets/nsceper1_$RUN.bin}"
-python3 "$ROOT/tools/pack_nsceper1.py" --from-quantised "$ckpt/quantised.bin" "${PACK_FLAGS[@]}" -o "$ROOT/$NET_REL"
-python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras true -o "$ROOT/train/candidates/nsceper1_$RUN.uci"
-python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras false -o "$ROOT/train/candidates/nsceper1_${RUN}_extras_off.uci"
 ENGINE="${NSCE_ENGINE:-$ROOT/build/nsce}"
-python3 "$ROOT/tools/per1_float_ref.py" --net "$ROOT/$NET_REL" --engine "$ENGINE" --n "${NSCE_FLOAT_REF_N:-2000}" | tee -a "$TRAIN_LOG"
+if [[ "$GRAPH" == kb ]]; then
+  # per2_ref.py needs numpy, which the repo's .venv has.
+  PY="$ROOT/.venv/bin/python"
+  [[ -x "$PY" ]] || PY=python3
+  NET_REL="${NSCE_PACK_REL:-nets/nsceper2_$RUN.bin}"
+  "$PY" "$ROOT/tools/pack_nsceper2.py" --from-quantised "$ckpt/quantised.bin" -o "$ROOT/$NET_REL"
+  python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras false -o "$ROOT/train/candidates/nsceper2_${RUN}.uci"
+  "$PY" "$ROOT/tools/per2_ref.py" --net "$ROOT/$NET_REL" --engine "$ENGINE" --n "${NSCE_FLOAT_REF_N:-2000}" \
+    --json "$EXP/per2_ref.json" | tee -a "$TRAIN_LOG"
+else
+  NET_REL="${NSCE_PACK_REL:-nets/nsceper1_$RUN.bin}"
+  python3 "$ROOT/tools/pack_nsceper1.py" --from-quantised "$ckpt/quantised.bin" "${PACK_FLAGS[@]}" -o "$ROOT/$NET_REL"
+  python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras true -o "$ROOT/train/candidates/nsceper1_$RUN.uci"
+  python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras false -o "$ROOT/train/candidates/nsceper1_${RUN}_extras_off.uci"
+  python3 "$ROOT/tools/per1_float_ref.py" --net "$ROOT/$NET_REL" --engine "$ENGINE" --n "${NSCE_FLOAT_REF_N:-2000}" | tee -a "$TRAIN_LOG"
+fi
 echo "$(date -Is) packed $ckpt -> $NET_REL sha256 $(sha256sum "$ROOT/$NET_REL" | cut -d' ' -f1)" | tee -a "$TRAIN_LOG"

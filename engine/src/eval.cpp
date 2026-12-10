@@ -2,6 +2,8 @@
 
 #include "nsce/nnue.hpp"
 
+#include <cstdlib>
+
 namespace nsce {
 namespace {
 

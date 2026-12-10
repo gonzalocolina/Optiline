@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(nsce VERSION 0.13.0 LANGUAGES CXX)
+project(nsce VERSION 0.14.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ add_library(nsce_engine
   engine/src/tt.cpp
   engine/src/eval.cpp
   engine/src/nnue.cpp
+  engine/src/nnue_per2.cpp
   engine/src/policy.cpp
   engine/src/controller.cpp
   engine/src/see.cpp
@@ -52,6 +53,9 @@ add_library(nsce_engine
 )
 
 target_include_directories(nsce_engine PUBLIC engine/include)
+# The layered PER2 head is float after its first layer. No a*b+c fusion, so
+# tools/per2_ref.py can reproduce it bit for bit on any compiler.
+set_source_files_properties(engine/src/nnue_per2.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_compile_definitions(nsce_engine PUBLIC "NSCE_VERSION=\"${PROJECT_VERSION}\"")
 
 find_package(Threads REQUIRED)
@@ -119,6 +123,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     engine/tests/test_perft.cpp
     engine/tests/test_board.cpp
     engine/tests/test_nnue.cpp
+    engine/tests/test_nnue_per2.cpp
     engine/tests/test_search.cpp
     engine/tests/test_see.cpp
     engine/tests/test_tt.cpp

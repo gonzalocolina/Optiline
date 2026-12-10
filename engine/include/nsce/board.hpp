@@ -52,6 +52,9 @@ class Position {
   Bitboard blockers_for_king() const;
   Square king_square(Color c) const { return lsb(pieces(c, KING)); }
   const NnueAccumulator& nnue_acc() const { return nnue_acc_; }
+  // King-bucket refresh cache. It depends only on the net and the pieces it
+  // has seen, so it survives set_fen and stays with this Position (and thread).
+  NnueRefreshCache& nnue_cache() const { return nnue_cache_; }
 
   bool in_check() const { return checkers_ != 0; }
   bool is_draw() const;
@@ -101,6 +104,7 @@ class Position {
   std::vector<Key> history_keys_;
   std::size_t repetition_start_ = 0;
   NnueAccumulator nnue_acc_{};
+  mutable NnueRefreshCache nnue_cache_{};
   Nnue* nnue_ = nullptr;
   bool nnue_live_ = false;
   bool use_extras_ = true;

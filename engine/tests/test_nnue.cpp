@@ -965,7 +965,7 @@ TEST(NnueTest, Per1SquareKernelSurvivesSaturatedInputs) {
   // 32-bit lanes ever hold. Exact here means no lane wrapped.
   for (const bool hl : {false, true}) {
     Per1Flat flat;
-    flat.hidden = NnueNet::kPer1Acc;
+    flat.hidden = NnueNet::kPer1MaxFt;
     flat.buckets = hl ? 0 : NnueNet::kPer1Buckets;
     flat.hl = hl;
     flat.w0.assign(static_cast<std::size_t>(NnueNet::kFeatures) * flat.hidden, 0);
@@ -1025,7 +1025,7 @@ TEST(NnueTest, Per1SimpleOutputBucketFollowsPieceCount) {
 TEST(NnueTest, Per1WideAccumulatorStaysIncremental) {
   init_bitboards();
   Zobrist::init();
-  const Per1Flat flat = random_per1_flat(NnueNet::kPer1Acc, NnueNet::kPer1Buckets, false, 127, 7);
+  const Per1Flat flat = random_per1_flat(NnueNet::kPer1MaxFt, NnueNet::kPer1Buckets, false, 127, 7);
   auto path = std::filesystem::temp_directory_path() / "nsce_per1_wide_inc.bin";
   write_per1_flat(path, flat);
   Nnue nnue;
@@ -1062,7 +1062,7 @@ TEST(NnueTest, Per1WideAccumulatorStaysIncremental) {
 TEST(NnueTest, Per1RejectsWidthsTheKernelsCannotStep) {
   init_bitboards();
   Zobrist::init();
-  for (const int hidden : {24, NnueNet::kPer1Acc + 16}) {
+  for (const int hidden : {24, NnueNet::kPer1MaxFt + 16}) {
     Per1Flat flat;
     flat.hidden = hidden;
     flat.w0.assign(static_cast<std::size_t>(NnueNet::kFeatures) * hidden, 0);

@@ -22,6 +22,11 @@ cp -f train/bullet_nsce_simple_binpack.rs third_party/bullet/examples/nsce_simpl
 if ! grep -q 'name = "nsce_simple_binpack"' "$TOML"; then
   printf '\n[[example]]\nname = "nsce_simple_binpack"\npath = "../../examples/nsce_simple_binpack.rs"\n' >> "$TOML"
 fi
+# King-bucketed NSCEPER2 nets (v2 simple head, v3 layered head), same binpacks.
+cp -f train/bullet_nsce_kb_binpack.rs third_party/bullet/examples/nsce_kb_binpack.rs
+if ! grep -q 'name = "nsce_kb_binpack"' "$TOML"; then
+  printf '\n[[example]]\nname = "nsce_kb_binpack"\npath = "../../examples/nsce_kb_binpack.rs"\n' >> "$TOML"
+fi
 # Entry counts of a binpack, before and after the training filter.
 cp -f train/bullet_binpack_stats.rs third_party/bullet/examples/nsce_binpack_stats.rs
 if ! grep -q 'name = "nsce_binpack_stats"' "$TOML"; then

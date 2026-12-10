@@ -40,7 +40,8 @@ GROUP_NAMES = {
 
 KING_BUCKET_MAGICS = {b"NSCEHFKP", b"NSCEKAT1"}
 NNUE768_MAGICS = {b"NSCENNUE"}
-PER1_MAGICS = {b"NSCEPER1"}
+# NSCEPER2 (king-bucketed) goes through the same eval path as PER1 in the engine.
+PER1_MAGICS = {b"NSCEPER1", b"NSCEPER2"}
 
 
 def parse_uci_options(path: Path) -> dict[str, str]:

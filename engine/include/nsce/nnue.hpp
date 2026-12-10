@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,14 @@ class Position;
 //   Simple: (768→N)×2 SCReLU → 1 (header l2=l3=0). buckets=0 is one output;
 //        buckets=8 picks the output weights by piece count.
 //   HL: (768→N)×2 SCReLU → 32 SCReLU → 1 (header buckets=0, l2=32, l3=1).
-//   N is any multiple of 16 up to kPer1Acc.
+//   N is any multiple of 16 up to kPer1MaxFt.
+// King-bucketed dual-perspective net (NSCEPER2), see tools/pack_nsceper2.py:
+//   inputs 768 × in_buckets, the bucket picked by the perspective's own king and
+//   the board mirrored left-right when that king stands on files e–h (bullet's
+//   ChessBucketsMirrored). Two heads:
+//   simple:  (768·B→N)×2 SCReLU → 8 material output buckets (v2).
+//   layered: (768·B→N)×2 pairwise CReLU → N int8 → 16 SCReLU → 32 SCReLU → 1,
+//            8 material output buckets, float after the first layer (v3).
 //   HalfKA / threats / pawn-pairs stay a later generation.
 struct NnueNet {
   static constexpr int kFeatures = 12 * 64;
@@ -37,7 +45,14 @@ struct NnueNet {
   static constexpr int kPer1Hidden = 512;
   static constexpr int kPer1SimpleHidden = 512;
   static constexpr int kPer1Hl = 32;
-  static constexpr int kPer1Acc = 1024;
+  // Accumulator capacity. PER1 nets stop at kPer1MaxFt (the SCReLU kernel's
+  // int32 lanes); PER2 nets go up to kPer2MaxFt.
+  static constexpr int kPer1Acc = 2048;
+  static constexpr int kPer1MaxFt = 1024;
+  static constexpr int kPer2MaxFt = kPer1Acc;
+  static constexpr int kPer2MaxInBuckets = 32;
+  static constexpr int kPer2L2 = 16;
+  static constexpr int kPer2L3 = 32;
   static constexpr int kPer1L2 = 32;
   static constexpr int kPer1L3 = 32;
   static constexpr int kPer1L2Act = 2 * kPer1L2;
@@ -87,6 +102,43 @@ struct NnueNet {
   int per1_qa = kPer1QA;
   int per1_qb = kPer1QB;
   int per1_scale = kPer1Scale;
+
+  // NSCEPER2. per1 is also set, so eval.cpp treats it as a PER1 net
+  // (finish_per1, faded extras); per1_ft, per1_b0, per1_qa/qb/scale,
+  // per1_out_buckets, per1_simple_w1/b1 and per1_fast carry over unchanged.
+  bool per2 = false;
+  bool per2_layered = false;
+  int per2_in_buckets = 1;
+  int per2_pair_shift = 0;
+  std::array<uint8_t, 32> per2_layout{};   // as stored: rank-major, files a–d
+  std::array<uint8_t, 64> per2_bucket{};   // expanded to every king square
+  std::vector<int16_t> per2_w0{};          // [in_buckets * 768][ft]
+  // Layered head. l1w is regrouped for the sparse kernel:
+  // [out bucket][ft / 4 input chunks][kPer2L2 outputs][4 inputs].
+  std::vector<int8_t> per2_l1w{};
+  // WASM SIMD128 has no u8 x i8 dot product, so its kernel reads the same
+  // weights widened to int16, in pairs of inputs: [bucket][ft / 2][kPer2L2][2].
+  // Built only for that target.
+  std::vector<int16_t> per2_l1w16{};
+  std::vector<float> per2_l1b{};           // [bucket][kPer2L2]
+  std::vector<float> per2_l2w{};           // [bucket][kPer2L2 inputs][kPer2L3 outputs]
+  std::vector<float> per2_l2b{};           // [bucket][kPer2L3]
+  std::vector<float> per2_l3w{};           // [bucket][kPer2L3]
+  std::vector<float> per2_l3b{};           // [bucket]
+  float per2_l1_dequant = 0.0f;
+  // Changes on every successful load, so refresh caches know to start over.
+  uint64_t serial = 0;
+};
+
+// Per-thread cache of king-bucket accumulators (a "finny table"). An entry
+// holds one perspective's accumulator for one bucket and mirror, plus the
+// pieces it was built from; a refresh only adds and removes what changed.
+struct NnueRefreshCache {
+  uint64_t serial = 0;
+  int ft = 0;
+  int slots = 0;
+  std::vector<int16_t> acc{};                     // [slot][ft]
+  std::vector<std::array<Bitboard, 12>> pieces{};  // [slot][piece]
 };
 
 struct NnueAccumulator {
@@ -112,6 +164,9 @@ class Nnue {
   bool uses_king_buckets() const { return net_.loaded && (net_.halfkp || net_.kat); }
   bool uses_kat() const { return net_.loaded && net_.kat; }
   bool uses_per1() const { return net_.loaded && net_.per1; }
+  bool uses_per2() const { return net_.loaded && net_.per2; }
+  // King moves can change the feature set of the mover's perspective.
+  bool king_moves_refresh() const { return net_.loaded && (net_.halfkp || net_.kat || net_.per2); }
   void set_enabled(bool on) { enabled_ = on && net_.loaded; }
   bool is_enabled() const { return enabled_ && net_.loaded; }
 
@@ -128,9 +183,20 @@ class Nnue {
   const NnueNet& net() const { return net_; }
 
  private:
+  bool load_impl(const std::string& path);
   void add_piece_for(NnueAccumulator& acc, Color perspective, Piece pc, Square sq) const;
   void remove_piece_for(NnueAccumulator& acc, Color perspective, Piece pc, Square sq) const;
   void refresh_perspective(const Position& pos, NnueAccumulator& acc, Color perspective) const;
+
+  // NSCEPER2 (nnue_per2.cpp).
+  bool load_per2(std::ifstream& in, const std::string& path);
+  void per2_set_king(NnueAccumulator& acc, Color perspective, Square king) const;
+  void per2_add(NnueAccumulator& acc, Piece pc, Square sq) const;
+  void per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const;
+  void per2_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from, Square to) const;
+  void per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, Color perspective) const;
+  void per2_refresh(const Position& pos, NnueAccumulator& acc) const;
+  int per2_evaluate(const NnueAccumulator& acc, Color stm) const;
 
   NnueNet net_{};
   bool enabled_ = true;
@@ -146,6 +212,20 @@ inline int per1_feature(Color perspective, Piece pc, Square sq) {
   if (perspective == BLACK) oriented_pc += (pc < 6 ? 6 : -6);
   return oriented_pc * 64 + oriented_sq;
 }
+
+// bullet's ChessBucketsMirrored: the king square is read from the
+// perspective's side of the board, files e–h are mirrored onto d–a, and a
+// 32-entry layout (rank-major, files a–d) names each square's bucket.
+inline int per2_mirror(Color perspective, Square king) {
+  const int oriented = perspective == WHITE ? static_cast<int>(king) : (static_cast<int>(king) ^ 56);
+  return (oriented & 7) > 3 ? 7 : 0;
+}
+
+inline int per2_feature(Color perspective, int bucket, int mirror, Piece pc, Square sq) {
+  return bucket * NnueNet::kFeatures + (per1_feature(perspective, pc, sq) ^ mirror);
+}
+
+std::array<uint8_t, 64> per2_expand_layout(const std::array<uint8_t, 32>& layout);
 
 inline int per1_output_bucket(int piece_count) {
   const int n = std::clamp(piece_count, 2, 32);
