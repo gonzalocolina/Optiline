@@ -229,8 +229,9 @@ fn latest_checkpoint(dir: &Path) -> Option<(usize, PathBuf)> {
     best
 }
 
-fn header(arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32]) -> Vec<u8> {
-    let mut h = b"NSCEQB01".to_vec();
+fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32]) -> Vec<u8> {
+    let magic: &[u8] = if w0_bits == 8 { b"NSCEQB02" } else { b"NSCEQB01" };
+    let mut h = magic.to_vec();
     for v in [arch, ft as i32, in_buckets as i32, OUTPUT_BUCKETS as i32] {
         h.extend_from_slice(&v.to_le_bytes());
     }
@@ -259,6 +260,13 @@ fn main() {
     let layout_name = std::env::var("NSCE_LAYOUT").unwrap_or_else(|_| "kb4".to_string());
     let bucket_layout = layout(&layout_name);
     let in_buckets = get_num_buckets(&bucket_layout);
+    let w0_bits = env_usize("NSCE_W0_BITS", 8);
+    if w0_bits != 8 && w0_bits != 16 {
+        eprintln!("NSCE_W0_BITS={w0_bits}: use 8 or 16");
+        std::process::exit(1);
+    }
+    let qa: i16 = if w0_bits == 8 { 127 } else { 255 };
+    let use_factoriser = in_buckets > 1;
     let initial_lr = env_f32("NSCE_LR", 0.001);
     let final_lr = initial_lr * 0.3f32.powi(5);
     let batch_size = env_usize("NSCE_BATCH", 16_384);
@@ -270,23 +278,42 @@ fn main() {
     println!("wdl_proportion={wdl_proportion}");
     println!("binpacks={binpacks}");
     println!(
-        "graph={arch_name} ft={ft} layout={layout_name} in_buckets={in_buckets} out_buckets={OUTPUT_BUCKETS} lr={initial_lr} batch={batch_size}"
+        "graph={arch_name} ft={ft} layout={layout_name} in_buckets={in_buckets} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} qa={qa} lr={initial_lr} batch={batch_size}"
     );
 
-    // l0w is saved with the factoriser folded into every bucket.
-    let merged_l0w = SavedFormat::id("l0w")
-        .transform(move |store, weights| {
-            let factoriser = store.get("l0f").values.f32().repeat(in_buckets);
-            weights.into_iter().zip(factoriser).map(|(a, b)| a + b).collect()
-        })
-        .round()
-        .quantise::<i16>(255);
-    let head = SavedFormat::custom(header(i32::from(layered), ft, in_buckets, &bucket_layout));
+    // l0w is saved with the factoriser folded into every bucket (when in_buckets > 1).
+    let merged_l0w = if w0_bits == 8 {
+        if use_factoriser {
+            SavedFormat::id("l0w")
+                .transform(move |store, weights| {
+                    let factoriser = store.get("l0f").values.f32().repeat(in_buckets);
+                    weights.into_iter().zip(factoriser).map(|(a, b)| (a + b).clamp(-1.0, 1.0)).collect()
+                })
+                .round()
+                .quantise::<i8>(127)
+        } else {
+            SavedFormat::id("l0w")
+                .transform(|_, weights| weights.into_iter().map(|a| a.clamp(-1.0, 1.0)).collect())
+                .round()
+                .quantise::<i8>(127)
+        }
+    } else if use_factoriser {
+        SavedFormat::id("l0w")
+            .transform(move |store, weights| {
+                let factoriser = store.get("l0f").values.f32().repeat(in_buckets);
+                weights.into_iter().zip(factoriser).map(|(a, b)| a + b).collect()
+            })
+            .round()
+            .quantise::<i16>(255)
+    } else {
+        SavedFormat::id("l0w").round().quantise::<i16>(255)
+    };
+    let head = SavedFormat::custom(header(w0_bits, i32::from(layered), ft, in_buckets, &bucket_layout));
     let save_format = if layered {
         vec![
             head,
             merged_l0w,
-            SavedFormat::id("l0b").round().quantise::<i16>(255),
+            SavedFormat::id("l0b").round().quantise::<i16>(qa),
             // [bucket * 16 + neuron][ft]; the engine regroups it for the sparse kernel.
             SavedFormat::id("l1w").transpose().round().quantise::<i8>(64),
             SavedFormat::id("l1b"),
@@ -299,9 +326,9 @@ fn main() {
         vec![
             head,
             merged_l0w,
-            SavedFormat::id("l0b").round().quantise::<i16>(255),
+            SavedFormat::id("l0b").round().quantise::<i16>(qa),
             SavedFormat::id("l1w").round().quantise::<i16>(64).transpose(),
-            SavedFormat::id("l1b").round().quantise::<i32>(255 * 64),
+            SavedFormat::id("l1b").round().quantise::<i32>(i32::from(qa) * 64),
         ]
     };
 
@@ -313,10 +340,12 @@ fn main() {
         .save_format(&save_format)
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-            let l0f = builder.new_weights("l0f", Shape::new(ft, 768), InitSettings::Zeroed);
             let mut l0 = builder.new_affine("l0", 768 * in_buckets, ft);
             l0.init_with_effective_input_size(32);
-            l0.weights = l0.weights + l0f.repeat(in_buckets);
+            if use_factoriser {
+                let l0f = builder.new_weights("l0f", Shape::new(ft, 768), InitSettings::Zeroed);
+                l0.weights = l0.weights + l0f.repeat(in_buckets);
+            }
             if layered {
                 let l1 = builder.new_affine("l1", ft, OUTPUT_BUCKETS * L2);
                 let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
@@ -336,10 +365,23 @@ fn main() {
             }
         });
 
-    // Bucket weight plus factoriser must stay inside the i16 range at QA = 255.
-    let stricter_clipping = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
-    trainer.optimiser.set_params_for_weight("l0w", stricter_clipping);
-    trainer.optimiser.set_params_for_weight("l0f", stricter_clipping);
+    // Keep merged FT weights inside the quantised range ([-0.99, 0.99] for i8).
+    if w0_bits == 8 && use_factoriser {
+        trainer.optimiser.set_params_for_weight(
+            "l0f",
+            AdamWParams { max_weight: 0.65, min_weight: -0.65, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "l0w",
+            AdamWParams { max_weight: 0.34, min_weight: -0.34, ..Default::default() },
+        );
+    } else {
+        let stricter_clipping = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
+        trainer.optimiser.set_params_for_weight("l0w", stricter_clipping);
+        if use_factoriser {
+            trainer.optimiser.set_params_for_weight("l0f", stricter_clipping);
+        }
+    }
 
     let output_directory = std::env::var("NSCE_CHECKPOINT_DIR").unwrap_or_else(|_| {
         if smoke {
@@ -355,7 +397,7 @@ fn main() {
     let data_id = data_identity(&binpack_paths);
     println!("data={data_id} superbatches={superbatches} batches_per_superbatch={batches_per_superbatch}");
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 

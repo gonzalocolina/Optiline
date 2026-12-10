@@ -41,7 +41,8 @@ def fake_blobs(shape: pack.Shape) -> dict[str, bytes]:
 
 
 def fake_quantised(shape: pack.Shape, blobs: dict[str, bytes]) -> bytes:
-    head = pack.QB_MAGIC + struct.pack("<4i", shape.arch, shape.ft, shape.in_buckets, shape.out_buckets)
+    magic = pack.QB_MAGIC_V2 if shape.w0_bits == 8 else pack.QB_MAGIC_V1
+    head = magic + struct.pack("<4i", shape.arch, shape.ft, shape.in_buckets, shape.out_buckets)
     head += bytes(shape.layout)
     body = head + b"".join(blobs[name] for name, _ in shape.blocks())
     pad = (64 - len(body) % 64) % 64
@@ -59,9 +60,9 @@ class LayoutTest(unittest.TestCase):
 
 class ShapeTest(unittest.TestCase):
     def test_layered_sizes(self) -> None:
-        shape = pack.Shape(1, 1536, pack.LAYOUTS["kb10"])
+        shape_i16 = pack.Shape(1, 1536, pack.LAYOUTS["kb10"], w0_bits=16)
         self.assertEqual(
-            dict(shape.blocks()),
+            dict(shape_i16.blocks()),
             {
                 "w0": 10 * 768 * 1536 * 2,
                 "b0": 1536 * 2,
@@ -73,7 +74,10 @@ class ShapeTest(unittest.TestCase):
                 "l3b": 8 * 4,
             },
         )
-        self.assertEqual(len(shape.header()), 84)
+        self.assertEqual(len(shape_i16.header()), 84)
+        shape_i8 = pack.Shape(1, 1536, pack.LAYOUTS["kb10"], w0_bits=8)
+        self.assertEqual(dict(shape_i8.blocks())["w0"], 10 * 768 * 1536)
+        self.assertEqual(len(shape_i8.header()), 84)
 
     def test_rejects_bad_shapes(self) -> None:
         for bad in (
@@ -100,18 +104,20 @@ class PackTest(unittest.TestCase):
             self.assertEqual(pack.read_shape(data), shape)
             self.assertEqual(len(data), shape.file_size())
             fields = struct.unpack_from("<11i", data, 8)
-            l2, l3, shift = (16, 32, 9) if shape.arch == 1 else (0, 0, 0)
+            l2, l3, shift = (16, 32, shape.pair_shift) if shape.arch == 1 else (0, 0, 0)
             self.assertEqual(
                 fields,
-                (1, shape.arch, shape.ft, shape.in_buckets, shape.out_buckets, l2, l3, 255, 64, 400, shift),
+                (shape.version, shape.arch, shape.ft, shape.in_buckets, shape.out_buckets, l2, l3, shape.qa, 64, 400, shift),
             )
             self.assertEqual(pack.split_blocks(shape, data, 84), blobs)
 
     def test_layered_roundtrip(self) -> None:
-        self.roundtrip(pack.Shape(1, 128, pack.LAYOUTS["kb10"]))
+        self.roundtrip(pack.Shape(1, 128, pack.LAYOUTS["kb10"], w0_bits=16))
+        self.roundtrip(pack.Shape(1, 128, pack.LAYOUTS["kb10"], w0_bits=8))
 
     def test_simple_roundtrip(self) -> None:
-        self.roundtrip(pack.Shape(0, 64, pack.LAYOUTS["kb4"]))
+        self.roundtrip(pack.Shape(0, 64, pack.LAYOUTS["kb4"], w0_bits=16))
+        self.roundtrip(pack.Shape(0, 64, pack.LAYOUTS["kb4"], w0_bits=8))
 
     def test_rejects_a_shape_mismatch(self) -> None:
         shape = pack.Shape(1, 128, pack.LAYOUTS["kb10"])
@@ -158,14 +164,15 @@ class ReferenceTest(unittest.TestCase):
     def test_random_net_loads_in_the_reference(self) -> None:
         import per2_ref
 
-        shape = pack.Shape(1, 64, pack.LAYOUTS["kb4"])
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "r.bin"
-            pack.write_per2(path, shape, pack.random_blobs(shape, 3))
-            net = per2_ref.Per2Net(path)
-            fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
-            self.assertIsInstance(net.eval_int(fen), int)
-            self.assertLess(abs(net.eval_float(fen) - net.eval_int(fen)), 400)
+        for w0_bits in (16, 8):
+            shape = pack.Shape(1, 64, pack.LAYOUTS["kb4"], w0_bits=w0_bits)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"r_{w0_bits}.bin"
+                pack.write_per2(path, shape, pack.random_blobs(shape, 3))
+                net = per2_ref.Per2Net(path)
+                fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+                self.assertIsInstance(net.eval_int(fen), int)
+                self.assertLess(abs(net.eval_float(fen) - net.eval_int(fen)), 400)
 
 
 if __name__ == "__main__":

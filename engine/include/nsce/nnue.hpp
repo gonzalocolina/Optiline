@@ -108,11 +108,13 @@ struct NnueNet {
   // per1_out_buckets, per1_simple_w1/b1 and per1_fast carry over unchanged.
   bool per2 = false;
   bool per2_layered = false;
+  bool per2_i8 = false;
   int per2_in_buckets = 1;
   int per2_pair_shift = 0;
   std::array<uint8_t, 32> per2_layout{};   // as stored: rank-major, files a–d
   std::array<uint8_t, 64> per2_bucket{};   // expanded to every king square
-  std::vector<int16_t> per2_w0{};          // [in_buckets * 768][ft]
+  std::vector<int16_t> per2_w0{};          // v1: [in_buckets * 768][ft] int16
+  std::vector<int8_t> per2_w0_i8{};        // v2: [in_buckets * 768][ft] int8
   // Layered head. l1w is regrouped for the sparse kernel:
   // [out bucket][ft / 4 input chunks][kPer2L2 outputs][4 inputs].
   std::vector<int8_t> per2_l1w{};

@@ -74,7 +74,13 @@ void write_per2(const std::filesystem::path& path, const Per2Flat& f) {
   auto put = [&](const auto& v) {
     out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(v[0])));
   };
-  put(f.w0);
+  if (f.version == 2) {
+    std::vector<int8_t> w0_i8(f.w0.size());
+    for (std::size_t i = 0; i < f.w0.size(); ++i) w0_i8[i] = static_cast<int8_t>(f.w0[i]);
+    put(w0_i8);
+  } else {
+    put(f.w0);
+  }
   put(f.b0);
   if (f.arch == 0) {
     put(f.w1);
@@ -91,21 +97,25 @@ void write_per2(const std::filesystem::path& path, const Per2Flat& f) {
 
 // Magnitudes chosen so accumulators and every layer land both inside and at
 // the edges of their clamps.
-Per2Flat random_per2(int arch, int ft, const std::array<uint8_t, 32>& layout, unsigned seed, int out_buckets = 8) {
+Per2Flat random_per2(int arch, int ft, const std::array<uint8_t, 32>& layout, unsigned seed, int out_buckets = 8,
+                     int version = 1) {
   std::mt19937 rng(seed);
   auto uni = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
   auto unf = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
   Per2Flat f;
+  f.version = version;
   f.arch = arch;
   f.ft = ft;
   f.layout = layout;
   f.in_buckets = *std::max_element(layout.begin(), layout.end()) + 1;
   f.out_buckets = out_buckets;
-  f.shift = arch == 1 ? 9 : 0;
+  f.qa = version == 2 ? 127 : 255;
+  f.shift = arch == 1 ? (version == 2 ? 7 : 9) : 0;
   f.w0.resize(static_cast<std::size_t>(f.in_buckets) * 768 * ft);
-  for (auto& w : f.w0) w = static_cast<int16_t>(uni(-48, 48));
+  const int w_lim = version == 2 ? 24 : 48;
+  for (auto& w : f.w0) w = static_cast<int16_t>(uni(-w_lim, w_lim));
   f.b0.resize(ft);
-  for (auto& b : f.b0) b = static_cast<int16_t>(uni(-60, 200));
+  for (auto& b : f.b0) b = static_cast<int16_t>(version == 2 ? uni(-30, 100) : uni(-60, 200));
   if (arch == 0) {
     f.w1.resize(static_cast<std::size_t>(out_buckets) * 2 * ft);
     for (auto& w : f.w1) w = static_cast<int16_t>(uni(-127, 127));
@@ -530,8 +540,18 @@ TEST_F(Per2Test, RejectsMalformedHeaders) {
   };
   {
     Per2Flat f = good;
-    f.version = 2;
+    f.version = 3;
     expect_reject(f, "version");
+  }
+  {
+    Per2Flat f = random_per2(1, 64, kLayout10, 92, 8, 2);
+    f.qa = 255;
+    expect_reject(f, "v2 layered needs qa 127");
+  }
+  {
+    Per2Flat f = random_per2(1, 64, kLayout10, 92, 8, 2);
+    f.shift = 9;
+    expect_reject(f, "v2 layered needs shift 7");
   }
   {
     Per2Flat f = good;
@@ -568,17 +588,33 @@ TEST_F(Per2Test, RejectsMalformedHeaders) {
 
 TEST_F(Per2Test, PairwiseKernelMatchesScalar) {
   std::mt19937 rng(101);
-  for (const int half : {32, 512, 1024}) {
-    alignas(64) std::array<int16_t, 2 * NnueNet::kPer2MaxFt> acc{};
-    for (int i = 0; i < 2 * half; ++i)
-      acc[i] = static_cast<int16_t>(std::uniform_int_distribution<int>(-32768, 32767)(rng) >> (rng() % 8));
-    acc[0] = 255;
-    acc[half] = 255;  // the maximum product
-    alignas(64) std::array<uint8_t, NnueNet::kPer2MaxFt> a{}, b{};
-    per2_detail::pairwise_reference(acc.data(), a.data(), half, 255, 9);
-    per2_detail::pairwise_fast(acc.data(), b.data(), half, 255, 9);
-    EXPECT_EQ(a[0], 127);
-    for (int i = 0; i < half; ++i) ASSERT_EQ(a[i], b[i]) << half << " " << i;
+  for (const auto [qa, shift, expected_max] : std::array<std::tuple<int, int, int>, 2>{{{255, 9, 127}, {127, 7, 126}}}) {
+    for (const int half : {32, 512, 1024}) {
+      alignas(64) std::array<int16_t, 2 * NnueNet::kPer2MaxFt> acc{};
+      for (int i = 0; i < 2 * half; ++i)
+        acc[i] = static_cast<int16_t>(std::uniform_int_distribution<int>(-32768, 32767)(rng) >> (rng() % 8));
+      acc[0] = static_cast<int16_t>(qa);
+      acc[half] = static_cast<int16_t>(qa);  // the maximum product
+      alignas(64) std::array<uint8_t, NnueNet::kPer2MaxFt> a{}, b{};
+      per2_detail::pairwise_reference(acc.data(), a.data(), half, qa, shift);
+      per2_detail::pairwise_fast(acc.data(), b.data(), half, qa, shift);
+      EXPECT_EQ(a[0], expected_max);
+      for (int i = 0; i < half; ++i) ASSERT_EQ(a[i], b[i]) << qa << "/" << shift << " " << half << " " << i;
+    }
+  }
+}
+
+TEST_F(Per2Test, Int8V2NetsStayExact) {
+  for (const int arch : {0, 1}) {
+    const Per2Flat f = random_per2(arch, 128, kLayout10, 141 + arch, 8, 2);
+    const auto path = temp_net(arch == 0 ? "nsce_per2_v2_simple.bin" : "nsce_per2_v2_layered.bin");
+    write_per2(path, f);
+    Nnue nnue;
+    ASSERT_TRUE(nnue.load(path.string()));
+    ASSERT_TRUE(nnue.net().per2_i8);
+    EXPECT_TRUE(nnue.net().per2_w0.empty());
+    walk_and_check(nnue, f, 150 + arch, 4, 40);
+    std::filesystem::remove(path);
   }
 }
 

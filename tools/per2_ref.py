@@ -88,14 +88,15 @@ class Per2Net:
         data = path.read_bytes()
         self.shape = read_shape(data)
         s = self.shape
-        self.qa, self.qb, self.scale, self.shift = 255, 64, 400, 9
+        self.qa, self.qb, self.scale, self.shift = s.qa, 64, 400, s.pair_shift
         off = 84
         blocks = {}
         for name, n in s.blocks():
             blocks[name] = data[off : off + n]
             off += n
         ft, ob = s.ft, s.out_buckets
-        self.w0 = np.frombuffer(blocks["w0"], "<i2").reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
+        w0_dtype = "i1" if s.w0_bits == 8 else "<i2"
+        self.w0 = np.frombuffer(blocks["w0"], w0_dtype).reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
         self.b0 = np.frombuffer(blocks["b0"], "<i2").astype(np.int64)
         if s.arch == 0:
             self.w1 = np.frombuffer(blocks["w1"], "<i2").reshape(ob, 2 * ft).astype(np.int64)
