@@ -618,3 +618,54 @@ TEST_F(Per2Test, SquareKernelMatchesScalarAtFullWidth) {
         << trial;
   }
 }
+
+TEST_F(Per2Test, LazyMultiPlySkipMatchesReference) {
+  const Per2Flat flat = random_per2(1, 128, kLayout10, 131);
+  const auto path = temp_net("nsce_per2_lazy_skip.bin");
+  write_per2(path, flat);
+  Nnue nnue;
+  ASSERT_TRUE(nnue.load(path.string()));
+  std::filesystem::remove(path);
+
+  const char* fens[] = {
+      "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+      "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+      "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+  };
+  std::mt19937 rng(1337);
+  for (const char* fen : fens) {
+    Position pos;
+    pos.set_nnue(&nnue);
+    pos.set_fen(fen);
+    std::vector<Move> played;
+    std::vector<StateInfo> states(64);
+    for (int step = 0; step < 200; ++step) {
+      // Descend 1..6 plies without calling evaluate() on intermediate nodes.
+      const int burst = 1 + static_cast<int>(rng() % 6);
+      for (int b = 0; b < burst && played.size() < 40; ++b) {
+        MoveList list;
+        generate_legal(pos, list);
+        if (list.size == 0) break;
+        const Move m = list.moves[rng() % list.size];
+        pos.do_move(m, states[played.size()]);
+        played.push_back(m);
+      }
+      // Materialize only at the leaf (skipping intermediate plies).
+      expect_matches_reference(nnue, pos, flat, "lazy_leaf");
+      // Unwind a random number of plies and occasionally evaluate mid-stack.
+      const int unwind = std::min<int>(static_cast<int>(played.size()), 1 + static_cast<int>(rng() % 6));
+      for (int u = 0; u < unwind; ++u) {
+        const Move m = played.back();
+        played.pop_back();
+        pos.undo_move(m, states[played.size()]);
+        if (rng() % 3 == 0) expect_matches_reference(nnue, pos, flat, "lazy_unwind");
+      }
+    }
+    while (!played.empty()) {
+      const Move m = played.back();
+      played.pop_back();
+      pos.undo_move(m, states[played.size()]);
+    }
+    expect_matches_reference(nnue, pos, flat, "lazy_root");
+  }
+}

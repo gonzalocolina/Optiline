@@ -91,6 +91,8 @@ void Position::clear() {
   history_keys_.reserve(512);
   repetition_start_ = 0;
   nnue_live_ = false;
+  nnue_lazy_ = false;
+  acc_ply_ = 0;
   nnue_acc_ = {};
 }
 
@@ -106,7 +108,7 @@ void Position::put_piece(Piece pc, Square s) {
   const PieceType pt = type_of(pc);
   if (pt == PAWN) pawn_key_ ^= Zobrist::psq[pc][s];
   else if (pt != KING) nonpawn_key_ ^= Zobrist::psq[pc][s];
-  if (nnue_live_ && nnue_ && nnue_->is_enabled()) nnue_->add_piece(nnue_acc_, pc, s);
+  if (nnue_live_ && !nnue_lazy_ && nnue_ && nnue_->is_enabled()) nnue_->add_piece(nnue_acc_, pc, s);
 }
 
 void Position::remove_piece(Square s) {
@@ -124,7 +126,7 @@ void Position::remove_piece(Square s) {
     if (pt == PAWN) pawn_key_ ^= Zobrist::psq[pc][s];
     else if (pt != KING) nonpawn_key_ ^= Zobrist::psq[pc][s];
   }
-  if (nnue_live_ && nnue_ && nnue_->is_enabled() && pc != NO_PIECE)
+  if (nnue_live_ && !nnue_lazy_ && nnue_ && nnue_->is_enabled() && pc != NO_PIECE)
     nnue_->remove_piece(nnue_acc_, pc, s);
 }
 
@@ -133,8 +135,9 @@ void Position::move_piece(Square from, Square to) {
   nnue_acc_.threats_valid = false;
   Piece pc = board_[from];
   const PieceType pt = type_of(pc);
-  const bool refresh_halfkp = nnue_ && nnue_->king_moves_refresh() && pt == KING;
-  if (nnue_live_ && nnue_ && nnue_->is_enabled() && !refresh_halfkp) {
+  const bool eager_nnue = nnue_live_ && !nnue_lazy_ && nnue_ && nnue_->is_enabled();
+  const bool refresh_halfkp = eager_nnue && nnue_->king_moves_refresh() && pt == KING;
+  if (eager_nnue && !refresh_halfkp) {
     nnue_->remove_piece(nnue_acc_, pc, from);
     nnue_->add_piece(nnue_acc_, pc, to);
   }
@@ -148,7 +151,7 @@ void Position::move_piece(Square from, Square to) {
   occupied_ ^= from_to;
   board_[to] = pc;
   board_[from] = NO_PIECE;
-  if (refresh_halfkp && nnue_live_ && nnue_->is_enabled()) nnue_->update_king_move(nnue_acc_, *this, pc, from, to);
+  if (refresh_halfkp) nnue_->update_king_move(nnue_acc_, *this, pc, from, to);
 }
 
 void Position::set_nnue(Nnue* nnue) {
@@ -158,11 +161,30 @@ void Position::set_nnue(Nnue* nnue) {
 
 void Position::refresh_nnue() {
   if (nnue_ && nnue_->is_enabled()) {
-    nnue_->refresh(*this, nnue_acc_);
-    nnue_live_ = true;
+    if (nnue_->uses_per1()) {
+      nnue_lazy_ = true;
+      nnue_live_ = true;
+      acc_ply_ = 0;
+      if (acc_stack_.empty()) acc_stack_.resize(1);
+      acc_stack_[0].acc = {};
+      nnue_->refresh(*this, acc_stack_[0].acc);
+      acc_stack_[0].computed = {true, true};
+      acc_stack_[0].needs_refresh = {false, false};
+    } else {
+      nnue_lazy_ = false;
+      nnue_->refresh(*this, nnue_acc_);
+      nnue_live_ = true;
+    }
   } else {
     nnue_live_ = false;
+    nnue_lazy_ = false;
   }
+}
+
+void Position::ensure_nnue_acc() const {
+  const NnueAccNode& top = acc_stack_[acc_ply_];
+  if (top.computed[WHITE] && top.computed[BLACK]) return;
+  nnue_->materialize(*this, acc_stack_, acc_ply_);
 }
 
 void Position::set_startpos() {
@@ -442,6 +464,7 @@ void Position::do_move(Move m, StateInfo& st) {
   ++halfmove_;
   if (type_of(pc) == PAWN || m.is_capture() || m.is_ep()) halfmove_ = 0;
 
+  NnueDirtyPieces dirty{};
   if (m.is_castle()) {
     bool kingside = file_of(to) > file_of(from);
     Square rfrom = kingside ? (us == WHITE ? SQ_H1 : SQ_H8) : (us == WHITE ? SQ_A1 : SQ_A8);
@@ -451,9 +474,18 @@ void Position::do_move(Move m, StateInfo& st) {
     Piece rook = board_[rfrom];
     key_ ^= Zobrist::psq[rook][rfrom] ^ Zobrist::psq[rook][rto];
     move_piece(rfrom, rto);
+    if (nnue_lazy_) {
+      dirty.num_sub = 2;
+      dirty.sub_pc = {pc, rook};
+      dirty.sub_sq = {from, rfrom};
+      dirty.num_add = 2;
+      dirty.add_pc = {pc, rook};
+      dirty.add_sq = {to, rto};
+    }
   } else {
+    Square cap_sq = to;
     if (m.is_ep()) {
-      Square cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
+      cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
       st.captured = board_[cap_sq];
       key_ ^= Zobrist::psq[st.captured][cap_sq];
       remove_piece(cap_sq);
@@ -466,19 +498,62 @@ void Position::do_move(Move m, StateInfo& st) {
     key_ ^= Zobrist::psq[pc][from];
     move_piece(from, to);
 
+    Piece placed = pc;
     if (m.is_promotion()) {
       remove_piece(to);
-      Piece promo = make_piece(us, m.promotion());
-      put_piece(promo, to);
-      key_ ^= Zobrist::psq[promo][to];
+      placed = make_piece(us, m.promotion());
+      put_piece(placed, to);
+      key_ ^= Zobrist::psq[placed][to];
     } else {
       key_ ^= Zobrist::psq[pc][to];
+    }
+
+    if (nnue_lazy_) {
+      dirty.sub_pc[0] = pc;
+      dirty.sub_sq[0] = from;
+      if (st.captured != NO_PIECE) {
+        dirty.num_sub = 2;
+        dirty.sub_pc[1] = st.captured;
+        dirty.sub_sq[1] = cap_sq;
+      } else {
+        dirty.num_sub = 1;
+      }
+      dirty.num_add = 1;
+      dirty.add_pc[0] = placed;
+      dirty.add_sq[0] = to;
     }
 
     if (m.is_double_push()) {
       ep_square_ = static_cast<Square>((from + to) / 2);
       key_ ^= Zobrist::enpassant[file_of(ep_square_)];
     }
+  }
+
+  if (nnue_lazy_) {
+    const int next_ply = acc_ply_ + 1;
+    if (next_ply >= static_cast<int>(acc_stack_.size())) acc_stack_.resize(next_ply + 1);
+    const NnueAccNode& prev = acc_stack_[acc_ply_];
+    NnueAccNode& cur = acc_stack_[next_ply];
+    cur.dirty = dirty;
+    cur.computed = {false, false};
+    cur.needs_refresh = {false, false};
+    cur.acc.piece_count = static_cast<uint8_t>(prev.acc.piece_count - (st.captured != NO_PIECE ? 1 : 0));
+    cur.acc.threats_valid = false;
+    if (nnue_->uses_per2()) {
+      cur.acc.king_bucket = prev.acc.king_bucket;
+      cur.acc.mirror = prev.acc.mirror;
+      if (type_of(pc) == KING) {
+        const int oriented = us == WHITE ? static_cast<int>(to) : (static_cast<int>(to) ^ 56);
+        const uint8_t nb = nnue_->net().per2_bucket[oriented];
+        const uint8_t nm = static_cast<uint8_t>(per2_mirror(us, to));
+        if (nb != prev.acc.king_bucket[us] || nm != prev.acc.mirror[us]) {
+          cur.acc.king_bucket[us] = nb;
+          cur.acc.mirror[us] = nm;
+          cur.needs_refresh[us] = true;
+        }
+      }
+    }
+    acc_ply_ = next_ply;
   }
 
   key_ ^= Zobrist::castling[castling_];
@@ -519,6 +594,7 @@ void Position::undo_move(Move m, const StateInfo& st) {
   blockers_valid_ = false;
   attacks_valid_ = false;
   repetition_start_ = st.repetition_start;
+  if (nnue_lazy_) --acc_ply_;
 
   if (m.is_castle()) {
     bool kingside = file_of(to) > file_of(from);

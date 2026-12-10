@@ -153,6 +153,22 @@ struct NnueAccumulator {
   mutable bool threats_valid = false;
 };
 
+struct NnueDirtyPieces {
+  uint8_t num_sub = 0;
+  uint8_t num_add = 0;
+  std::array<Piece, 2> sub_pc{};
+  std::array<Square, 2> sub_sq{};
+  std::array<Piece, 2> add_pc{};
+  std::array<Square, 2> add_sq{};
+};
+
+struct NnueAccNode {
+  NnueAccumulator acc{};
+  NnueDirtyPieces dirty{};
+  std::array<bool, 2> computed{false, false};
+  std::array<bool, 2> needs_refresh{false, false};
+};
+
 class Nnue {
  public:
   Nnue() = default;
@@ -175,6 +191,7 @@ class Nnue {
   void remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const;
   void update_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from,
                         Square to) const;
+  void materialize(const Position& pos, std::vector<NnueAccNode>& stack, int ply) const;
 
   // Score from side-to-move perspective (centipawns).
   int evaluate(const NnueAccumulator& acc, Color stm) const;

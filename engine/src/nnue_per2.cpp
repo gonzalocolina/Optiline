@@ -88,6 +88,35 @@ inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb,
                        _mm256_sub_epi16(b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cb + i))));
   }
 }
+inline void sub1_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* a0, int n) {
+  for (int i = 0; i < n; i += 16) {
+    __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+    v = _mm256_sub_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)));
+    v = _mm256_add_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v);
+  }
+}
+inline void sub2_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      int n) {
+  for (int i = 0; i < n; i += 16) {
+    __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+    v = _mm256_sub_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)));
+    v = _mm256_sub_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)));
+    v = _mm256_add_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v);
+  }
+}
+inline void sub2_add2(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      const int16_t* a1, int n) {
+  for (int i = 0; i < n; i += 16) {
+    __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+    v = _mm256_sub_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)));
+    v = _mm256_sub_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)));
+    v = _mm256_add_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+    v = _mm256_add_epi16(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v);
+  }
+}
 #elif defined(__wasm_simd128__)
 inline void add_col(int16_t* acc, const int16_t* col, int n) {
   for (int i = 0; i < n; i += 8)
@@ -109,6 +138,35 @@ inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb,
     wasm_v128_store(ab + i, wasm_i16x8_sub(wasm_v128_load(ab + i), wasm_v128_load(cb + i)));
   }
 }
+inline void sub1_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* a0, int n) {
+  for (int i = 0; i < n; i += 8) {
+    v128_t v = wasm_v128_load(src + i);
+    v = wasm_i16x8_sub(v, wasm_v128_load(s0 + i));
+    v = wasm_i16x8_add(v, wasm_v128_load(a0 + i));
+    wasm_v128_store(dst + i, v);
+  }
+}
+inline void sub2_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      int n) {
+  for (int i = 0; i < n; i += 8) {
+    v128_t v = wasm_v128_load(src + i);
+    v = wasm_i16x8_sub(v, wasm_v128_load(s0 + i));
+    v = wasm_i16x8_sub(v, wasm_v128_load(s1 + i));
+    v = wasm_i16x8_add(v, wasm_v128_load(a0 + i));
+    wasm_v128_store(dst + i, v);
+  }
+}
+inline void sub2_add2(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      const int16_t* a1, int n) {
+  for (int i = 0; i < n; i += 8) {
+    v128_t v = wasm_v128_load(src + i);
+    v = wasm_i16x8_sub(v, wasm_v128_load(s0 + i));
+    v = wasm_i16x8_sub(v, wasm_v128_load(s1 + i));
+    v = wasm_i16x8_add(v, wasm_v128_load(a0 + i));
+    v = wasm_i16x8_add(v, wasm_v128_load(a1 + i));
+    wasm_v128_store(dst + i, v);
+  }
+}
 #else
 inline int16_t wrap16(int v) { return static_cast<int16_t>(static_cast<uint16_t>(v)); }
 inline void add_col(int16_t* acc, const int16_t* col, int n) {
@@ -124,6 +182,17 @@ inline void add2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb,
 inline void sub2(int16_t* aw, int16_t* ab, const int16_t* cw, const int16_t* cb, int n) {
   sub_col(aw, cw, n);
   sub_col(ab, cb, n);
+}
+inline void sub1_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* a0, int n) {
+  for (int i = 0; i < n; ++i) dst[i] = wrap16(src[i] - s0[i] + a0[i]);
+}
+inline void sub2_add1(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      int n) {
+  for (int i = 0; i < n; ++i) dst[i] = wrap16(src[i] - s0[i] - s1[i] + a0[i]);
+}
+inline void sub2_add2(int16_t* dst, const int16_t* src, const int16_t* s0, const int16_t* s1, const int16_t* a0,
+                      const int16_t* a1, int n) {
+  for (int i = 0; i < n; ++i) dst[i] = wrap16(src[i] - s0[i] - s1[i] + a0[i] + a1[i]);
 }
 #endif
 
@@ -551,6 +620,66 @@ void Nnue::per2_refresh(const Position& pos, NnueAccumulator& acc) const {
   acc.piece_count = static_cast<uint8_t>(popcount(pos.occupied()));
   per2_refresh_perspective(pos, acc, WHITE);
   per2_refresh_perspective(pos, acc, BLACK);
+}
+
+void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int ply) const {
+  const int ft = net_.per1_ft;
+  const bool is_per2 = net_.per2;
+  const int16_t* w0 = is_per2 ? net_.per2_w0.data() : net_.per1_w0.data();
+
+  for (int p_idx = 0; p_idx < 2; ++p_idx) {
+    const Color p = static_cast<Color>(p_idx);
+    if (stack[ply].computed[p]) continue;
+
+    int anc = ply;
+    bool need_refresh = false;
+    while (anc > 0 && !stack[anc].computed[p]) {
+      if (stack[anc].needs_refresh[p]) {
+        need_refresh = true;
+        break;
+      }
+      --anc;
+    }
+
+    if (need_refresh || !stack[anc].computed[p]) {
+      if (is_per2) {
+        per2_refresh_perspective(pos, stack[ply].acc, p);
+      } else {
+        int16_t* dst = stack[ply].acc.per1[p].data();
+        std::copy(net_.per1_b0.begin(), net_.per1_b0.begin() + ft, dst);
+        for (int sq = 0; sq < SQUARE_NB; ++sq) {
+          const Piece pc = pos.piece_on(static_cast<Square>(sq));
+          if (pc == NO_PIECE) continue;
+          const int f = per1_feature(p, pc, static_cast<Square>(sq));
+          add_col(dst, w0 + static_cast<std::size_t>(f) * ft, ft);
+        }
+      }
+      stack[ply].computed[p] = true;
+      continue;
+    }
+
+    for (int i = anc + 1; i <= ply; ++i) {
+      const NnueDirtyPieces& d = stack[i].dirty;
+      const int16_t* src = stack[i - 1].acc.per1[p].data();
+      int16_t* dst = stack[i].acc.per1[p].data();
+      const int bucket = is_per2 ? stack[i].acc.king_bucket[p] : 0;
+      const int mirror = is_per2 ? stack[i].acc.mirror[p] : 0;
+      auto col = [&](Piece pc, Square sq) -> const int16_t* {
+        const int f = is_per2 ? per2_feature(p, bucket, mirror, pc, sq) : per1_feature(p, pc, sq);
+        return w0 + static_cast<std::size_t>(f) * ft;
+      };
+      if (d.num_sub == 1 && d.num_add == 1) {
+        sub1_add1(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.add_pc[0], d.add_sq[0]), ft);
+      } else if (d.num_sub == 2 && d.num_add == 1) {
+        sub2_add1(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.sub_pc[1], d.sub_sq[1]),
+                  col(d.add_pc[0], d.add_sq[0]), ft);
+      } else if (d.num_sub == 2 && d.num_add == 2) {
+        sub2_add2(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.sub_pc[1], d.sub_sq[1]),
+                  col(d.add_pc[0], d.add_sq[0]), col(d.add_pc[1], d.add_sq[1]), ft);
+      }
+      stack[i].computed[p] = true;
+    }
+  }
 }
 
 int Nnue::per2_evaluate(const NnueAccumulator& acc, Color stm) const {
