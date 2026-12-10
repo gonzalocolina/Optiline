@@ -12,6 +12,8 @@
 #   NSCE_BINPACKS     comma separated; default every train/data/sfbinpack/*.binpack
 #                     (bash tools/fetch_test80.sh downloads them)
 #   NSCE_RUN          run name (default <graph><ft>_binpack)
+#   NSCE_WAIT_GPU     1 (default): before each start or resume, wait until no
+#                     other process holds the GPU (train/wait_gpu_free.sh)
 #   NSCE_SUPERBATCHES, NSCE_LR, NSCE_WDL, NSCE_BATCH, NSCE_THREADS, ...
 #                     read by the trainer itself
 #
@@ -176,6 +178,11 @@ echo "train manifest $EXP/manifest.json"
 
 tries=0
 while true; do
+  # The GPU is shared with other jobs: start (and resume) only when no other
+  # process holds it. NSCE_WAIT_GPU=0 skips the wait.
+  if [[ "${NSCE_WAIT_GPU:-1}" != 0 ]]; then
+    bash "$ROOT/train/wait_gpu_free.sh" --quiet-checks "${NSCE_GPU_QUIET_CHECKS:-3}" | tee -a "$TRAIN_LOG"
+  fi
   echo "$(date -Is) train try=$((tries + 1)) latest=$(ls -d "$NSCE_CHECKPOINT_DIR"/nsce-* 2>/dev/null | sort -t- -k2 -n | tail -1 || echo none)" | tee -a "$TRAIN_LOG"
   # Bullet redraws its progress line with carriage returns and colours it;
   # keep whole plain lines.

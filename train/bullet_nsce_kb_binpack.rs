@@ -147,6 +147,40 @@ fn training_source_sha256() -> String {
     file_sha256(&path)
 }
 
+/// Identity of the training data: each binpack's name and size, plus its line
+/// in a SHA256SUMS file next to it when there is one (tools/fetch_test80.sh
+/// writes it). Hashing ~80 GB on every start would take minutes; the names,
+/// sizes and recorded hashes catch a changed or reordered data set.
+fn data_identity(paths: &[&str]) -> String {
+    let mut text = String::new();
+    for p in paths {
+        let path = Path::new(p);
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or_else(|err| {
+            eprintln!("cannot stat binpack {p}: {err}");
+            std::process::exit(1);
+        });
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let recorded = path
+            .parent()
+            .map(|d| d.join("SHA256SUMS"))
+            .and_then(|sums| std::fs::read_to_string(sums).ok())
+            .and_then(|sums| {
+                sums.lines()
+                    .find(|l| l.split_whitespace().nth(1) == Some(name.as_str()))
+                    .and_then(|l| l.split_whitespace().next().map(str::to_string))
+            })
+            .unwrap_or_else(|| "-".to_string());
+        text.push_str(&format!("{name}:{size}:{recorded};"));
+    }
+    // FNV-1a 64: a short, stable tag for graph_id (not a security hash).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}x{h:016x}", paths.len())
+}
+
 fn ensure_graph_dir(dir: &Path, graph_id: &str) {
     let path = dir.join("graph_id");
     let accept_unmarked = std::env::var("NSCE_ACCEPT_UNMARKED").ok().as_deref() == Some("1");
@@ -316,8 +350,12 @@ fn main() {
     });
     std::fs::create_dir_all(&output_directory).ok();
     let graph_sha = training_source_sha256();
+    // Resuming must continue the same run: same graph source, data and
+    // schedule length (the cosine LR depends on the number of superbatches).
+    let data_id = data_identity(&binpack_paths);
+    println!("data={data_id} superbatches={superbatches} batches_per_superbatch={batches_per_superbatch}");
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
