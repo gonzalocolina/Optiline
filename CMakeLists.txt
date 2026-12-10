@@ -54,8 +54,12 @@ add_library(nsce_engine
 
 target_include_directories(nsce_engine PUBLIC engine/include)
 # The layered PER2 head is float after its first layer. No a*b+c fusion, so
-# tools/per2_ref.py can reproduce it bit for bit on any compiler.
-set_source_files_properties(engine/src/nnue_per2.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+# tools/per2_ref.py can reproduce it bit for bit on any compiler. The C++
+# reference in test_nnue_per2.cpp needs the same flag: where the target ISA has
+# FMA (-march=x86-64-v3, or a compiler that defaults to it), GCC's default
+# -ffp-contract=fast would fuse the reference and not the engine.
+set_source_files_properties(engine/src/nnue_per2.cpp engine/tests/test_nnue_per2.cpp
+                            PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_compile_definitions(nsce_engine PUBLIC "NSCE_VERSION=\"${PROJECT_VERSION}\"")
 
 find_package(Threads REQUIRED)
