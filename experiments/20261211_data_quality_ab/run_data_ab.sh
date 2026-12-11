@@ -24,6 +24,7 @@ run_train() {
   echo "$(date -Is) === TRAIN $run (i8_kb1_1536 filter=clean wdl=$wdl split=2024 sb=$SB) ==="
   NSCE_GRAPH=kb NSCE_ARCH=layered NSCE_LAYOUT=kb1 NSCE_FT=1536 NSCE_W0_BITS=8 \
     NSCE_FILTER=clean NSCE_DATA_SPLIT=2024 NSCE_SHUFFLE_FILES=1 NSCE_WDL="$wdl" \
+    NSCE_BUFFER_MB="${AB_BUFFER_MB:-1024}" NSCE_QUEUE="${AB_QUEUE:-8}" \
     NSCE_SUPERBATCHES="$SB" NSCE_SAVE_RATE=5 NSCE_FLOAT_REF_MAX_CP=200 \
     NSCE_RUN="$run" NSCE_EXP_DIR="$EXP/$tag" \
     NSCE_CHECKPOINT_DIR="$ROOT/train/bullet_checkpoints_$run" \
