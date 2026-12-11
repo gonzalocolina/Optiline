@@ -56,11 +56,21 @@ fi
 
 if [[ -z "${NSCE_BINPACKS:-}" ]]; then
   shopt -s nullglob
-  files=("$ROOT"/train/data/sfbinpack/*.binpack)
+  # Default to 2024 months (newest Stockfish data), keeping 2023-11 reserved
+  # for out-of-sample validation. Set NSCE_DATA_SPLIT=all to include 2023.
+  if [[ "${NSCE_DATA_SPLIT:-2024}" == 2024 ]]; then
+    files=("$ROOT"/train/data/sfbinpack/test80-2024-*.binpack)
+  else
+    files=("$ROOT"/train/data/sfbinpack/*.binpack)
+  fi
   shopt -u nullglob
   if (( ${#files[@]} == 0 )); then
     echo "no binpacks under train/data/sfbinpack; run bash tools/fetch_test80.sh" >&2
     exit 1
+  fi
+  # Deterministic interleaved order so early and late superbatches see mixed months.
+  if [[ "${NSCE_SHUFFLE_FILES:-1}" != 0 ]] && (( ${#files[@]} > 1 )); then
+    mapfile -t files < <(printf '%s\n' "${files[@]}" | awk '{n[NR]=$0} END{for(i=1;i<=NR;i++){idx=((i*5)%NR)+1; if(!seen[idx]++){print n[idx]}}; for(i=1;i<=NR;i++) if(!seen[i]) print n[i]}')
   fi
   NSCE_BINPACKS=$(IFS=,; echo "${files[*]}")
 fi

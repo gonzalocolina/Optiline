@@ -396,8 +396,16 @@ fn main() {
     // schedule length (the cosine LR depends on the number of superbatches).
     let data_id = data_identity(&binpack_paths);
     println!("data={data_id} superbatches={superbatches} batches_per_superbatch={batches_per_superbatch}");
+    let filter_name = std::env::var("NSCE_FILTER").unwrap_or_else(|_| "clean".to_string());
+    let max_score: u16 = env_usize("NSCE_MAX_SCORE", if filter_name == "legacy" { 10_000 } else { 2_500 }) as u16;
+    if filter_name != "clean" && filter_name != "legacy" {
+        eprintln!("NSCE_FILTER={filter_name}: use clean or legacy");
+        std::process::exit(1);
+    }
+    let filter_spec = format!("{filter_name}:{max_score}");
+    println!("filter={filter_spec}");
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
@@ -443,15 +451,34 @@ fn main() {
         output_directory: output_directory.as_str(),
         batch_queue_size,
     };
-    // bullet's own filter for these files: skip the opening, checks, captures,
-    // promotions and decided scores.
-    fn filter(entry: &TrainingDataEntry) -> bool {
-        entry.ply >= 16
-            && !entry.pos.is_checked(entry.pos.side_to_move())
-            && entry.score.unsigned_abs() <= 10000
-            && entry.mv.mtype() == MoveType::Normal
-            && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
-    }
+    // Data quality filter:
+    //   legacy: skip opening (<16), checks, captures/promotions, |score| > max_score.
+    //   clean:  also cap decided scores (default 2500 cp), drop trivial dead-draw
+    //           endgames (<=4 pieces & |score|<20, or exact-0 draws at ply>=80),
+    //           and drop strong score/WDL contradictions (|score|>=500 opposite to result).
+    let use_clean = filter_name == "clean";
+    let filter = move |entry: &TrainingDataEntry| -> bool {
+        if entry.ply < 16
+            || entry.pos.is_checked(entry.pos.side_to_move())
+            || entry.score.unsigned_abs() > max_score
+            || entry.mv.mtype() != MoveType::Normal
+            || entry.pos.piece_at(entry.mv.to()).piece_type() != PieceType::None
+        {
+            return false;
+        }
+        if use_clean {
+            if entry.pos.occupied().count() <= 4 && entry.score.unsigned_abs() < 20 {
+                return false;
+            }
+            if entry.score == 0 && entry.result == 0 && entry.ply >= 80 {
+                return false;
+            }
+            if (entry.score >= 500 && entry.result < 0) || (entry.score <= -500 && entry.result > 0) {
+                return false;
+            }
+        }
+        true
+    };
     let buffer_mb = env_usize("NSCE_BUFFER_MB", 4096);
     let dataloader = SfBinpackLoader::new_concat_multiple(&binpack_paths, buffer_mb, loader_threads, filter);
     trainer.run(&schedule, &settings, &dataloader);
