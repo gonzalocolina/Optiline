@@ -213,7 +213,7 @@ if [[ "$GRAPH" == kb ]]; then
   "$PY" "$ROOT/tools/pack_nsceper2.py" --from-quantised "$ckpt/quantised.bin" -o "$ROOT/$NET_REL"
   python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras false -o "$ROOT/train/candidates/nsceper2_${RUN}.uci"
   "$PY" "$ROOT/tools/per2_ref.py" --net "$ROOT/$NET_REL" --engine "$ENGINE" --n "${NSCE_FLOAT_REF_N:-2000}" \
-    --json "$EXP/per2_ref.json" | tee -a "$TRAIN_LOG"
+    --max-abs-cp "${NSCE_FLOAT_REF_MAX_CP:-8.0}" --json "$EXP/per2_ref.json" | tee -a "$TRAIN_LOG"
 else
   NET_REL="${NSCE_PACK_REL:-nets/nsceper1_$RUN.bin}"
   python3 "$ROOT/tools/pack_nsceper1.py" --from-quantised "$ckpt/quantised.bin" "${PACK_FLAGS[@]}" -o "$ROOT/$NET_REL"

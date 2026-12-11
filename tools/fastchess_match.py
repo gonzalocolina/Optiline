@@ -300,7 +300,7 @@ def main() -> int:
         "## Result (A − B)",
         "",
         "```text",
-        (final or text).strip(),
+        (summary.get("final_block") or text[-2000:]).strip(),
         "```",
         "",
     ]
