@@ -396,8 +396,8 @@ fn main() {
     // schedule length (the cosine LR depends on the number of superbatches).
     let data_id = data_identity(&binpack_paths);
     println!("data={data_id} superbatches={superbatches} batches_per_superbatch={batches_per_superbatch}");
-    let filter_name = std::env::var("NSCE_FILTER").unwrap_or_else(|_| "clean".to_string());
-    let max_score: u16 = env_usize("NSCE_MAX_SCORE", if filter_name == "legacy" { 10_000 } else { 2_500 }) as u16;
+    let filter_name = std::env::var("NSCE_FILTER").unwrap_or_else(|_| "legacy".to_string());
+    let max_score: u16 = env_usize("NSCE_MAX_SCORE", if filter_name == "clean" { 2_500 } else { 10_000 }) as u16;
     if filter_name != "clean" && filter_name != "legacy" {
         eprintln!("NSCE_FILTER={filter_name}: use clean or legacy");
         std::process::exit(1);
