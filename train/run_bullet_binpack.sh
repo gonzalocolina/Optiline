@@ -220,7 +220,11 @@ if [[ "$GRAPH" == kb ]]; then
   PY="$ROOT/.venv/bin/python"
   [[ -x "$PY" ]] || PY=python3
   NET_REL="${NSCE_PACK_REL:-nets/nsceper2_$RUN.bin}"
-  "$PY" "$ROOT/tools/pack_nsceper2.py" --from-quantised "$ckpt/quantised.bin" -o "$ROOT/$NET_REL"
+  PERM_FLAGS=()
+  if [[ "${NSCE_PERMUTE_FT:-1}" != 0 && -f "$ROOT/train/data/val_test80_50k.jsonl" ]]; then
+    PERM_FLAGS=(--permute-fens "$ROOT/train/data/val_test80_50k.jsonl" --permute-n "${NSCE_PERMUTE_N:-4000}")
+  fi
+  "$PY" "$ROOT/tools/pack_nsceper2.py" --from-quantised "$ckpt/quantised.bin" "${PERM_FLAGS[@]}" -o "$ROOT/$NET_REL"
   python3 "$ROOT/tools/write_per1_uci.py" --eval-file "$NET_REL" --extras false -o "$ROOT/train/candidates/nsceper2_${RUN}.uci"
   "$PY" "$ROOT/tools/per2_ref.py" --net "$ROOT/$NET_REL" --engine "$ENGINE" --n "${NSCE_FLOAT_REF_N:-2000}" \
     --max-abs-cp "${NSCE_FLOAT_REF_MAX_CP:-8.0}" --json "$EXP/per2_ref.json" | tee -a "$TRAIN_LOG"

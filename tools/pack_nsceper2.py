@@ -228,10 +228,97 @@ def random_blobs(shape: Shape, seed: int, b0_mean: float = 40.0) -> dict[str, by
     return blobs
 
 
+def permute_layered_blobs(
+    shape: Shape, blobs: dict[str, bytes], fens_path: Path, max_fens: int = 4000
+) -> dict[str, bytes]:
+    """Reorder pairwise FT pairs (p, p + ft/2) so frequently active neurons
+    cluster into the same 4-input chunks for the sparse L1 kernel. Exact
+    identity: integer L1 dot-product summation is commutative."""
+    if shape.arch != 1:
+        return blobs
+    import numpy as np
+    import per2_ref
+
+    ft, half, ob = shape.ft, shape.ft // 2, shape.out_buckets
+    w0_dtype = "i1" if shape.w0_bits == 8 else "<i2"
+    w0 = np.frombuffer(blobs["w0"], w0_dtype).reshape(shape.in_buckets * FEATURES, ft)
+    b0 = np.frombuffer(blobs["b0"], "<i2")
+    l1w = np.frombuffer(blobs["l1w"], "i1").reshape(ob, L2, ft)
+    qa, shift = shape.qa, shape.pair_shift
+    rnd = 1 << (shift - 1)
+
+    fens = per2_ref.load_fens(fens_path, max_fens)
+    # Track activation matrix (samples x half) for greedy 4-chunk clustering.
+    active = np.zeros((2 * len(fens), half), dtype=np.bool_)
+    w0_i32 = w0.astype(np.int32)
+    b0_i32 = b0.astype(np.int32)
+    row = 0
+    for fen in fens:
+        s_f, n_f, _ = per2_ref.bullet_features(fen, shape.layout)
+        for feats in (s_f, n_f):
+            acc = ((b0_i32 + w0_i32[feats].sum(0) + 32768) % 65536) - 32768
+            a = np.clip(acc[:half], 0, qa)
+            b = np.clip(acc[half:], 0, qa)
+            active[row] = ((a * b + rnd) >> shift) != 0
+            row += 1
+
+    # Measure before-permutation 4-chunk density.
+    before_chunks = active.reshape(row, half // 4, 4).any(axis=2).mean() * 100.0
+
+    # Greedy 4-chunk packing: seed each chunk with the most active remaining
+    # pair, then add the 3 remaining pairs that maximize overlap (minimize new
+    # nonzero chunks) with the chunk's current union mask.
+    freq = active.sum(axis=0)
+    order_desc = list(np.argsort(-freq, kind="stable"))
+    used = np.zeros(half, dtype=np.bool_)
+    perm: list[int] = []
+    # Pack as uint64 bitsets for fast popcount/overlap.
+    pad_rows = ((row + 63) // 64) * 64
+    padded = np.zeros((pad_rows, half), dtype=np.bool_)
+    padded[:row] = active
+    # bits: [half, pad_rows // 64] uint64
+    bits = np.ascontiguousarray(np.packbits(padded.T, axis=1, bitorder="little")).view(np.uint64)
+    pop = np.array([int(x).bit_count() for x in range(256)], dtype=np.uint8)
+
+    def bitcount_rows(arr_u64: np.ndarray) -> np.ndarray:
+        return pop[arr_u64.view(np.uint8)].reshape(arr_u64.shape[0], -1).sum(axis=1)
+
+    remaining = [int(i) for i in order_desc]
+    while remaining:
+        seed = remaining.pop(0)
+        chunk = [seed]
+        union = bits[seed].copy()
+        for _ in range(3):
+            if not remaining:
+                break
+            rem_arr = np.array(remaining, dtype=np.int32)
+            # Maximize Jaccard overlap (inter / union) so co-active neurons
+            # share the same 4-input chunk and rare neurons stay grouped too.
+            inter = bitcount_rows(bits[rem_arr] & union).astype(np.float64)
+            uni = bitcount_rows(bits[rem_arr] | union).astype(np.float64) + 1e-9
+            best_idx = int(np.argmax(inter / uni))
+            pick = remaining.pop(best_idx)
+            chunk.append(pick)
+            union |= bits[pick]
+        perm.extend(chunk)
+
+    perm_arr = np.array(perm, dtype=np.int32)
+    after_chunks = active[:, perm_arr].reshape(row, half // 4, 4).any(axis=2).mean() * 100.0
+    print(f"permuted FT pairs ({len(fens)} FENs): 4-chunk nonzero {before_chunks:.1f}% -> {after_chunks:.1f}%")
+
+    full_perm = np.concatenate([perm_arr, perm_arr + half])
+    out = dict(blobs)
+    out["w0"] = np.ascontiguousarray(w0[:, full_perm]).tobytes()
+    out["b0"] = np.ascontiguousarray(b0[full_perm]).tobytes()
+    out["l1w"] = np.ascontiguousarray(l1w[:, :, full_perm]).tobytes()
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--from-quantised", type=Path, help="bullet quantised.bin")
+    src.add_argument("--from-net", type=Path, help="existing NSCEPER2 .bin (for repacking / FT permutation)")
     src.add_argument("--random", action="store_true", help="random weights of the given shape")
     parser.add_argument("--arch", choices=sorted(ARCHS), default="layered")
     parser.add_argument("--ft", type=int, default=1536)
@@ -240,15 +327,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--w0-bits", type=int, choices=(8, 16), default=8)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--b0-mean", type=float, default=40.0, help="random: mean FT bias (lower = sparser)")
+    parser.add_argument("--permute-fens", type=Path, help="cluster layered FT pairs using activations on these FENs")
+    parser.add_argument("--permute-n", type=int, default=4000, help="number of FENs for --permute-fens")
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
     if args.from_quantised:
         shape, blobs = pack_from_quantised(args.from_quantised.read_bytes())
+    elif args.from_net:
+        raw = args.from_net.read_bytes()
+        shape = read_shape(raw)
+        blobs = split_blocks(shape, raw, 84)
     else:
         shape = Shape(ARCHS[args.arch], args.ft, LAYOUTS[args.layout], args.out_buckets, w0_bits=args.w0_bits)
         shape.check()
         blobs = random_blobs(shape, args.seed, args.b0_mean)
+    if args.permute_fens:
+        blobs = permute_layered_blobs(shape, blobs, args.permute_fens, max_fens=args.permute_n)
     write_per2(args.output, shape, blobs)
     arch = "layered" if shape.arch == 1 else "simple"
     print(
