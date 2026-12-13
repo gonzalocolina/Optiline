@@ -55,6 +55,40 @@ def run(cmd: list[str], log: Path) -> int:
         return subprocess.run(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
 
 
+def check_l1_alive(py: str, net: Path, fens_path: Path, n: int = 1000) -> dict:
+    """Return min alive L1 neurons across output buckets for a layered PER2 net."""
+    code = (
+        "import json, sys, numpy as np\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, 'tools')\n"
+        "import per2_ref\n"
+        "net = per2_ref.Per2Net(Path(sys.argv[1]))\n"
+        "if net.shape.arch != 1:\n"
+        "    print(json.dumps({'l1_alive': None, 'l1_alive_min': None}))\n"
+        "    raise SystemExit(0)\n"
+        "fens = per2_ref.load_fens(Path(sys.argv[2]), int(sys.argv[3]))\n"
+        "ob = net.shape.out_buckets\n"
+        "hits = np.zeros((ob, 16), dtype=np.int64)\n"
+        "cnt = np.zeros(ob, dtype=np.int64)\n"
+        "half = net.shape.ft // 2\n"
+        "rnd = 1 << (net.shift - 1)\n"
+        "for fen in fens:\n"
+        "    us, them, npcs = net._accs(fen)\n"
+        "    b = net._bucket(npcs)\n"
+        "    cnt[b] += 1\n"
+        "    act = np.concatenate([(np.clip(a[:half], 0, net.qa) * np.clip(a[half:], 0, net.qa) + rnd) >> net.shift for a in (us, them)])\n"
+        "    l1 = (net.l1w[b] * act).sum(1)\n"
+        "    h1 = np.clip(l1.astype(np.float32) * net.dequant + net.l1b[b], 0, 1)\n"
+        "    hits[b] += (h1 > 0)\n"
+        "alive = [int((hits[b] > 0).sum()) for b in range(ob) if cnt[b] >= 5]\n"
+        "print(json.dumps({'l1_alive': [int((hits[b] > 0).sum()) for b in range(ob)], 'l1_alive_min': min(alive) if alive else 0}))\n"
+    )
+    r = subprocess.run([py, "-c", code, str(net), str(fens_path), str(n)], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return {}
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
 def evaluate(sb: int, ckpt: Path, args: argparse.Namespace) -> dict:
     out = Path(args.outdir)
     py = str(VENV_PY if VENV_PY.exists() else Path(sys.executable))
@@ -72,6 +106,10 @@ def evaluate(sb: int, ckpt: Path, args: argparse.Namespace) -> dict:
     row["parity_pass"] = rc == 0
     row["int_mismatches"] = ref.get("int_mismatches")
     row["float_max_cp"] = ref.get("float_minus_cpp_max")
+    val_fens = ROOT / "train/data/val_test80_50k.jsonl"
+    if not val_fens.is_file():
+        val_fens = ROOT / "train/data/lichess_evals_1m.jsonl"
+    row.update(check_l1_alive(py, net, val_fens, n=1000))
     cfg = out / "nets" / f"sb{sb:04d}.uci"
     rel = net.resolve().relative_to(ROOT) if net.resolve().is_relative_to(ROOT) else net.resolve()
     if run([sys.executable, "tools/write_per1_uci.py", "--eval-file", str(rel), "--extras", "false", "-o", str(cfg)], log):
@@ -105,12 +143,14 @@ def plateau(rows: list[dict], k: int) -> bool:
 
 
 def write_md(rows: list[dict], path: Path) -> None:
-    lines = ["| superbatch | parity | float max cp | Elo vs promoted (fixed nodes) | games |", "|---:|---|---:|---|---:|"]
+    lines = ["| superbatch | parity | L1 alive min | float max cp | Elo vs promoted (fixed nodes) | games |", "|---:|---|---:|---:|---|---:|"]
     for r in rows:
         elo = f"{r['elo']:+.0f} ± {r['elo_err']:.0f}" if "elo" in r else r.get("error", "—")
         par = "pass" if r.get("parity_pass") else "FAIL"
         fmax = r.get("float_max_cp")
-        lines.append(f"| {r['superbatch']} | {par} | {fmax if fmax is not None else '—'} | {elo} | {r.get('games', '—')} |")
+        l1min = r.get("l1_alive_min")
+        l1s = f"{l1min}/16" if l1min is not None else "—"
+        lines.append(f"| {r['superbatch']} | {par} | {l1s} | {fmax if fmax is not None else '—'} | {elo} | {r.get('games', '—')} |")
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -121,6 +161,8 @@ def main() -> int:
     ap.add_argument("--every", type=int, default=10, help="evaluate superbatches that are multiples of this")
     ap.add_argument("--unit", default="", help="systemd user unit of the training; exit once it stops")
     ap.add_argument("--stop-unit", action="store_true", help="stop --unit on a plateau")
+    ap.add_argument("--abort-dead-bucket", action="store_true", help="stop --unit if any output bucket has < --min-alive-l1 live L1 neurons")
+    ap.add_argument("--min-alive-l1", type=int, default=4, help="minimum alive L1 neurons per output bucket")
     ap.add_argument("--plateau", type=int, default=3, help="evaluations without a significant gain")
     ap.add_argument("--engine", default=str(ROOT / "build" / "nsce"))
     ap.add_argument("--nodes", type=int, default=20000)
@@ -153,6 +195,15 @@ def main() -> int:
                 fh.write(json.dumps(row) + "\n")
             write_md(rows, args.outdir / "evals.md")
             print(json.dumps(row), flush=True)
+            l1min = row.get("l1_alive_min")
+            if args.abort_dead_bucket and l1min is not None and l1min < args.min_alive_l1:
+                print(
+                    f"DEAD_BUCKET: min alive L1 neurons = {l1min}/16 (< {args.min_alive_l1}), per-bucket={row.get('l1_alive')}",
+                    flush=True,
+                )
+                if args.unit:
+                    subprocess.run(["systemctl", "--user", "stop", args.unit])
+                return 2
             if plateau(rows, args.plateau):
                 print(f"PLATEAU: no gain beyond the error bar in the last {args.plateau} evaluations", flush=True)
                 if args.stop_unit and args.unit:

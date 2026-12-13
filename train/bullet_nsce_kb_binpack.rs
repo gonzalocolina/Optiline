@@ -23,7 +23,7 @@ use bullet_lib::{
         outputs::MaterialCount,
     },
     nn::{
-        InitSettings, Shape,
+        Affine, InitSettings, Shape,
         optimiser::{AdamW, AdamWParams},
     },
     trainer::{
@@ -267,8 +267,11 @@ fn main() {
     }
     let qa: i16 = if w0_bits == 8 { 127 } else { 255 };
     let use_factoriser = in_buckets > 1;
-    let initial_lr = env_f32("NSCE_LR", 0.001);
+    let initial_lr = env_f32("NSCE_LR", if layered { 0.0005 } else { 0.001 });
     let final_lr = initial_lr * 0.3f32.powi(5);
+    let warmup_batches = env_usize("NSCE_WARMUP_BATCHES", if smoke { 0 } else { 1_000 });
+    let l1_bias_init = env_f32("NSCE_L1_BIAS_INIT", 0.25);
+    let l2_bias_init = env_f32("NSCE_L2_BIAS_INIT", 0.20);
     let batch_size = env_usize("NSCE_BATCH", 16_384);
     let batches_per_superbatch = env_usize("NSCE_BATCHES", if smoke { 2 } else { 6_104 });
     let superbatches = env_usize("NSCE_SUPERBATCHES", if smoke { 1 } else { 100 });
@@ -347,8 +350,32 @@ fn main() {
                 l0.weights = l0.weights + l0f.repeat(in_buckets);
             }
             if layered {
-                let l1 = builder.new_affine("l1", ft, OUTPUT_BUCKETS * L2);
-                let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
+                // Positive bias init keeps all 16 L1 / 32 L2 SCReLU neurons active
+                // at the start of training and prevents whole output buckets from dying.
+                let l1 = Affine {
+                    weights: builder.new_weights(
+                        "l1w",
+                        (OUTPUT_BUCKETS * L2, ft),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() },
+                    ),
+                    bias: builder.new_weights(
+                        "l1b",
+                        (OUTPUT_BUCKETS * L2, 1),
+                        InitSettings::Normal { mean: l1_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l2 = Affine {
+                    weights: builder.new_weights(
+                        "l2w",
+                        (OUTPUT_BUCKETS * L3, L2),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2 as f32).sqrt() },
+                    ),
+                    bias: builder.new_weights(
+                        "l2b",
+                        (OUTPUT_BUCKETS * L3, 1),
+                        InitSettings::Normal { mean: l2_bias_init, stdev: 0.05 },
+                    ),
+                };
                 let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
                 // pairwise CReLU: first half times second half of each accumulator
                 let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
@@ -405,7 +432,7 @@ fn main() {
     let filter_spec = format!("{filter_name}:{max_score}");
     println!("filter={filter_spec}");
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
@@ -437,10 +464,13 @@ fn main() {
             end_superbatch: superbatches,
         },
         wdl_scheduler: wdl::ConstantWDL { value: wdl_proportion },
-        lr_scheduler: lr::CosineDecayLR {
-            initial_lr,
-            final_lr,
-            final_superbatch: superbatches,
+        lr_scheduler: lr::Warmup {
+            inner: lr::CosineDecayLR {
+                initial_lr,
+                final_lr,
+                final_superbatch: superbatches,
+            },
+            warmup_batches,
         },
         save_rate: env_usize("NSCE_SAVE_RATE", if smoke { 1 } else { 10 }),
     };
