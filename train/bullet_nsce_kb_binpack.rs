@@ -270,8 +270,11 @@ fn main() {
     let initial_lr = env_f32("NSCE_LR", if layered { 0.0005 } else { 0.001 });
     let final_lr = initial_lr * 0.3f32.powi(5);
     let warmup_batches = env_usize("NSCE_WARMUP_BATCHES", if smoke { 0 } else { 1_000 });
-    let l1_bias_init = env_f32("NSCE_L1_BIAS_INIT", 0.25);
-    let l2_bias_init = env_f32("NSCE_L2_BIAS_INIT", 0.20);
+    let l0_bias_init = env_f32("NSCE_L0_BIAS_INIT", 0.15);
+    let l1_bias_init = env_f32("NSCE_L1_BIAS_INIT", 0.40);
+    let l2_bias_init = env_f32("NSCE_L2_BIAS_INIT", 0.35);
+    let l1_std_div = env_f32("NSCE_L1_STD_DIV", 4.0);
+    let l2_std_div = env_f32("NSCE_L2_STD_DIV", 2.0);
     let batch_size = env_usize("NSCE_BATCH", 16_384);
     let batches_per_superbatch = env_usize("NSCE_BATCHES", if smoke { 2 } else { 6_104 });
     let superbatches = env_usize("NSCE_SUPERBATCHES", if smoke { 1 } else { 100 });
@@ -343,20 +346,37 @@ fn main() {
         .save_format(&save_format)
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-            let mut l0 = builder.new_affine("l0", 768 * in_buckets, ft);
-            l0.init_with_effective_input_size(32);
+            let mut l0 = if layered {
+                // Same anti-collapse init proven in bullet_nsce_hl_binpack.rs (commit 6287e9b):
+                // small FT bias lift + shrunk hidden weights + positive hidden biases keep
+                // every SCReLU unit strictly inside (0, 1), off both walls.
+                Affine {
+                    weights: builder.new_weights(
+                        "l0w",
+                        (ft, 768 * in_buckets),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() },
+                    ),
+                    bias: builder.new_weights(
+                        "l0b",
+                        (ft, 1),
+                        InitSettings::Normal { mean: l0_bias_init, stdev: 0.02 },
+                    ),
+                }
+            } else {
+                let mut a = builder.new_affine("l0", 768 * in_buckets, ft);
+                a.init_with_effective_input_size(32);
+                a
+            };
             if use_factoriser {
                 let l0f = builder.new_weights("l0f", Shape::new(ft, 768), InitSettings::Zeroed);
                 l0.weights = l0.weights + l0f.repeat(in_buckets);
             }
             if layered {
-                // Positive bias init keeps all 16 L1 / 32 L2 SCReLU neurons active
-                // at the start of training and prevents whole output buckets from dying.
                 let l1 = Affine {
                     weights: builder.new_weights(
                         "l1w",
                         (OUTPUT_BUCKETS * L2, ft),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() },
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
                     ),
                     bias: builder.new_weights(
                         "l1b",
@@ -368,7 +388,7 @@ fn main() {
                     weights: builder.new_weights(
                         "l2w",
                         (OUTPUT_BUCKETS * L3, L2),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2 as f32).sqrt() },
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2 as f32).sqrt() / l2_std_div },
                     ),
                     bias: builder.new_weights(
                         "l2b",

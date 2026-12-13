@@ -79,7 +79,7 @@ def check_l1_alive(py: str, net: Path, fens_path: Path, n: int = 1000) -> dict:
         "    act = np.concatenate([(np.clip(a[:half], 0, net.qa) * np.clip(a[half:], 0, net.qa) + rnd) >> net.shift for a in (us, them)])\n"
         "    l1 = (net.l1w[b] * act).sum(1)\n"
         "    h1 = np.clip(l1.astype(np.float32) * net.dequant + net.l1b[b], 0, 1)\n"
-        "    hits[b] += (h1 > 0)\n"
+        "    hits[b] += (h1 > 0) & (h1 < 1)\n"
         "alive = [int((hits[b] > 0).sum()) for b in range(ob) if cnt[b] >= 5]\n"
         "print(json.dumps({'l1_alive': [int((hits[b] > 0).sum()) for b in range(ob)], 'l1_alive_min': min(alive) if alive else 0}))\n"
     )
