@@ -451,8 +451,14 @@ fn main() {
     }
     let filter_spec = format!("{filter_name}:{max_score}");
     println!("filter={filter_spec}");
+    let init_ckpt = std::env::var("NSCE_INIT_CKPT").unwrap_or_default();
+    let init_tag = if init_ckpt.is_empty() {
+        String::new()
+    } else {
+        format!(" init={init_ckpt}")
+    };
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
@@ -463,11 +469,17 @@ fn main() {
             println!("resume checkpoint {} (superbatch {})", path.display(), n);
             trainer.load_from_checkpoint(path.to_str().expect("checkpoint path"));
             start_superbatch = n + 1;
+        } else if !init_ckpt.is_empty() {
+            println!("init checkpoint {init_ckpt}");
+            trainer.load_from_checkpoint(&init_ckpt);
         }
     } else if start_superbatch > 1 {
         let path = format!("{output_directory}/nsce-{}", start_superbatch - 1);
         println!("resume checkpoint {path}");
         trainer.load_from_checkpoint(&path);
+    } else if !init_ckpt.is_empty() {
+        println!("init checkpoint {init_ckpt}");
+        trainer.load_from_checkpoint(&init_ckpt);
     }
     if start_superbatch > superbatches {
         println!("already trained through superbatch {superbatches}; skip");
