@@ -427,6 +427,21 @@ void pairwise_scalar(const int16_t* acc, uint8_t* out, int half, int qa, int shi
   }
 }
 
+// 256-entry branchless LUT: kNnzLut[mask] lists the set bit indices of mask
+// in ascending order (padded with zeros), so 8 chunks/pairs can be scattered
+// into an nnz index buffer in one SIMD add+store with zero branches.
+struct NnzLut {
+  alignas(16) uint16_t rows[256][8]{};
+  constexpr NnzLut() {
+    for (int m = 0; m < 256; ++m) {
+      int k = 0;
+      for (int b = 0; b < 8; ++b)
+        if (m & (1 << b)) rows[m][k++] = static_cast<uint16_t>(b);
+    }
+  }
+};
+constexpr NnzLut kNnzLut{};
+
 #if defined(__AVX2__)
 template <int LeftShift>
 void pairwise_avx2(const int16_t* acc, uint8_t* out, int half, int qa) {
@@ -448,12 +463,43 @@ void pairwise_avx2(const int16_t* acc, uint8_t* out, int half, int qa) {
     _mm256_store_si256(reinterpret_cast<__m256i*>(out + i), packed);
   }
 }
+template <int LeftShift>
+int pairwise_nnz_avx2(const int16_t* acc, uint8_t* out, uint16_t* nnz, int base_chunk, int half, int qa) {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i vqa = _mm256_set1_epi16(static_cast<int16_t>(qa));
+  int count = 0;
+  for (int i = 0; i < half; i += 32) {
+    const __m256i a0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i)), zero), vqa);
+    const __m256i a1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i + 16)), zero), vqa);
+    const __m256i b0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + half + i)), zero), vqa);
+    const __m256i b1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + half + i + 16)), zero), vqa);
+    const __m256i p0 = _mm256_mulhrs_epi16(_mm256_slli_epi16(a0, LeftShift), b0);
+    const __m256i p1 = _mm256_mulhrs_epi16(_mm256_slli_epi16(a1, LeftShift), b1);
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(out + i), packed);
+    const unsigned mask =
+        ~static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, zero)))) & 0xFFu;
+    const __m128i idxs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzLut.rows[mask])),
+                                       _mm_set1_epi16(static_cast<int16_t>(base_chunk + (i >> 2))));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz + count), idxs);
+    count += __builtin_popcount(mask);
+  }
+  return count;
+}
 void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
   if (shift == 7) {
     pairwise_avx2<8>(acc, out, half, qa);
   } else {
     pairwise_avx2<6>(acc, out, half, qa);
   }
+}
+int pairwise_nnz(const int16_t* acc, uint8_t* out, uint16_t* nnz, int base_chunk, int half, int qa, int shift) {
+  if (shift == 7) return pairwise_nnz_avx2<8>(acc, out, nnz, base_chunk, half, qa);
+  return pairwise_nnz_avx2<6>(acc, out, nnz, base_chunk, half, qa);
 }
 #elif defined(__wasm_simd128__)
 template <int LeftShift>
@@ -471,12 +517,38 @@ void pairwise_wasm(const int16_t* acc, uint8_t* out, int half, int qa) {
     wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(p0, p1));
   }
 }
+template <int LeftShift>
+int pairwise_nnz_wasm(const int16_t* acc, uint8_t* out, uint16_t* nnz, int base_pair, int half, int qa) {
+  const v128_t zero = wasm_i16x8_splat(0);
+  const v128_t vqa = wasm_i16x8_splat(static_cast<int16_t>(qa));
+  int count = 0;
+  for (int i = 0; i < half; i += 16) {
+    const v128_t a0 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + i), zero), vqa);
+    const v128_t a1 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + i + 8), zero), vqa);
+    const v128_t b0 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + half + i), zero), vqa);
+    const v128_t b1 = wasm_i16x8_min(wasm_i16x8_max(wasm_v128_load(acc + half + i + 8), zero), vqa);
+    const v128_t p0 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(a0, LeftShift), b0);
+    const v128_t p1 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(a1, LeftShift), b1);
+    const v128_t packed = wasm_u8x16_narrow_i16x8(p0, p1);
+    wasm_v128_store(out + i, packed);
+    const unsigned mask = static_cast<unsigned>(wasm_i16x8_bitmask(wasm_i16x8_ne(packed, zero)));
+    const v128_t idxs = wasm_i16x8_add(wasm_v128_load(kNnzLut.rows[mask]),
+                                       wasm_i16x8_splat(static_cast<int16_t>(base_pair + (i >> 1))));
+    wasm_v128_store(nnz + count, idxs);
+    count += __builtin_popcount(mask);
+  }
+  return count;
+}
 void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
   if (shift == 7) {
     pairwise_wasm<8>(acc, out, half, qa);
   } else {
     pairwise_wasm<6>(acc, out, half, qa);
   }
+}
+int pairwise_nnz(const int16_t* acc, uint8_t* out, uint16_t* nnz, int base_pair, int half, int qa, int shift) {
+  if (shift == 7) return pairwise_nnz_wasm<8>(acc, out, nnz, base_pair, half, qa);
+  return pairwise_nnz_wasm<6>(acc, out, nnz, base_pair, half, qa);
 }
 #else
 void pairwise(const int16_t* acc, uint8_t* out, int half, int qa, int shift) {
@@ -501,34 +573,66 @@ void l1_sparse_scalar(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
 }
 
 #if defined(__AVX2__)
-void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
-  alignas(32) uint16_t nnz[NnueNet::kPer2MaxFt / 4];
-  int count = 0;
+void l1_sparse_from_nnz(const uint8_t* in, const uint16_t* nnz, int count, const int8_t* w, int32_t* out) {
   const __m256i zero = _mm256_setzero_si256();
-  for (int c = 0; c < n / 4; c += 8) {
-    const __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + 4 * c));
-    unsigned mask = ~static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)))) & 0xFFu;
-    while (mask) {
-      nnz[count++] = static_cast<uint16_t>(c + __builtin_ctz(mask));
-      mask &= mask - 1;
-    }
-  }
   const __m256i ones = _mm256_set1_epi16(1);
-  __m256i s0 = zero;
-  __m256i s1 = zero;
-  for (int i = 0; i < count; ++i) {
+  __m256i s0a = zero, s1a = zero, s0b = zero, s1b = zero;
+  int i = 0;
+  for (; i + 1 < count; i += 2) {
+    const int c0 = nnz[i];
+    const int c1 = nnz[i + 1];
+    int32_t x0, x1;
+    std::memcpy(&x0, in + 4 * c0, 4);
+    std::memcpy(&x1, in + 4 * c1, 4);
+    const __m256i xv0 = _mm256_set1_epi32(x0);
+    const __m256i xv1 = _mm256_set1_epi32(x1);
+    const int8_t* wc0 = w + static_cast<std::size_t>(c0) * kL2 * 4;
+    const int8_t* wc1 = w + static_cast<std::size_t>(c1) * kL2 * 4;
+    s0a = _mm256_add_epi32(
+        s0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc0))),
+                               ones));
+    s1a = _mm256_add_epi32(
+        s1a, _mm256_madd_epi16(
+                 _mm256_maddubs_epi16(xv0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc0 + 32))), ones));
+    s0b = _mm256_add_epi32(
+        s0b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc1))),
+                               ones));
+    s1b = _mm256_add_epi32(
+        s1b, _mm256_madd_epi16(
+                 _mm256_maddubs_epi16(xv1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc1 + 32))), ones));
+  }
+  __m256i s0 = _mm256_add_epi32(s0a, s0b);
+  __m256i s1 = _mm256_add_epi32(s1a, s1b);
+  if (i < count) {
     const int c = nnz[i];
     int32_t x;
     std::memcpy(&x, in + 4 * c, 4);
     const __m256i xv = _mm256_set1_epi32(x);
     const int8_t* wc = w + static_cast<std::size_t>(c) * kL2 * 4;
-    const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc));
-    const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + 32));
-    s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w0), ones));
-    s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w1), ones));
+    s0 = _mm256_add_epi32(
+        s0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc))),
+                              ones));
+    s1 = _mm256_add_epi32(
+        s1, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + 32))), ones));
   }
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), s0);
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 8), s1);
+}
+void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) {
+  alignas(32) uint16_t nnz[NnueNet::kPer2MaxFt / 4 + 8];
+  int count = 0;
+  const __m256i zero = _mm256_setzero_si256();
+  for (int c = 0; c < n / 4; c += 8) {
+    const __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + 4 * c));
+    const unsigned mask =
+        ~static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)))) & 0xFFu;
+    const __m128i idxs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzLut.rows[mask])),
+                                       _mm_set1_epi16(static_cast<int16_t>(c)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz + count), idxs);
+    count += __builtin_popcount(mask);
+  }
+  l1_sparse_from_nnz(in, nnz, count, w, out);
 }
 #else
 void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) { l1_sparse_scalar(in, n, w, out); }
@@ -538,17 +642,7 @@ void l1_sparse(const uint8_t* in, int n, const int8_t* w, int32_t* out) { l1_spa
 // pair costs four i32x4.dot_i16x8 (eight multiply-adds each) and nothing
 // else; pairs skip more zeros than chunks of four.
 #if defined(__wasm_simd128__)
-void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
-  alignas(16) uint16_t nnz[NnueNet::kPer2MaxFt / 2];
-  int count = 0;
-  const v128_t zero = wasm_i16x8_splat(0);
-  for (int p = 0; p < n / 2; p += 8) {
-    unsigned mask = wasm_i16x8_bitmask(wasm_i16x8_ne(wasm_v128_load(in + 2 * p), zero));
-    while (mask) {
-      nnz[count++] = static_cast<uint16_t>(p + __builtin_ctz(mask));
-      mask &= mask - 1;
-    }
-  }
+void l1_sparse_pairs_from_nnz(const uint8_t* in, const uint16_t* nnz, int count, const int16_t* w, int32_t* out) {
   v128_t s0 = wasm_i32x4_splat(0), s1 = s0, s2 = s0, s3 = s0;
   for (int i = 0; i < count; ++i) {
     const int p = nnz[i];
@@ -564,6 +658,19 @@ void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
   wasm_v128_store(out + 4, s1);
   wasm_v128_store(out + 8, s2);
   wasm_v128_store(out + 12, s3);
+}
+void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
+  alignas(16) uint16_t nnz[NnueNet::kPer2MaxFt / 2 + 8];
+  int count = 0;
+  const v128_t zero = wasm_i16x8_splat(0);
+  for (int p = 0; p < n / 2; p += 8) {
+    const unsigned mask = static_cast<unsigned>(wasm_i16x8_bitmask(wasm_i16x8_ne(wasm_v128_load(in + 2 * p), zero)));
+    const v128_t idxs =
+        wasm_i16x8_add(wasm_v128_load(kNnzLut.rows[mask]), wasm_i16x8_splat(static_cast<int16_t>(p)));
+    wasm_v128_store(nnz + count, idxs);
+    count += __builtin_popcount(mask);
+  }
+  l1_sparse_pairs_from_nnz(in, nnz, count, w, out);
 }
 #else
 void l1_sparse_pairs(const uint8_t* in, int n, const int16_t* w, int32_t* out) {
@@ -940,12 +1047,20 @@ int Nnue::per2_evaluate(const NnueAccumulator& acc, Color stm) const {
   const int half = ft / 2;
   const int shift = net_.per2_pair_shift;
   alignas(64) uint8_t act[NnueNet::kPer2MaxFt];
+  alignas(32) int32_t l1[kL2];
+#if defined(__AVX2__)
+  alignas(32) uint16_t nnz[NnueNet::kPer2MaxFt / 4 + 8];
+  int count = pairwise_nnz(acc.per1[stm].data(), act, nnz, 0, half, qa, shift);
+  count += pairwise_nnz(acc.per1[~stm].data(), act + half, nnz + count, half / 4, half, qa, shift);
+  l1_sparse_from_nnz(act, nnz, count, net_.per2_l1w.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
+#elif defined(__wasm_simd128__)
+  alignas(16) uint16_t nnz[NnueNet::kPer2MaxFt / 2 + 8];
+  int count = pairwise_nnz(acc.per1[stm].data(), act, nnz, 0, half, qa, shift);
+  count += pairwise_nnz(acc.per1[~stm].data(), act + half, nnz + count, half / 2, half, qa, shift);
+  l1_sparse_pairs_from_nnz(act, nnz, count, net_.per2_l1w16.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
+#else
   pairwise(acc.per1[stm].data(), act, half, qa, shift);
   pairwise(acc.per1[~stm].data(), act + half, half, qa, shift);
-  alignas(32) int32_t l1[kL2];
-#if defined(__wasm_simd128__)
-  l1_sparse_pairs(act, ft, net_.per2_l1w16.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
-#else
   l1_sparse(act, ft, net_.per2_l1w.data() + static_cast<std::size_t>(bucket) * ft * kL2, l1);
 #endif
 
