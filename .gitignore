@@ -20,6 +20,8 @@ nets/*
 !nets/nsceper1_hl_full.metrics.json
 !nets/nsceper1_simple1024_test80.bin
 !nets/nsceper1_simple1024_test80.metrics.json
+!nets/nsceper2_i8_kb1_1536_sb100_v2.bin
+!nets/nsceper2_i8_kb1_1536_sb100_v2.metrics.json
 train/data/*
 !train/data/validated/
 !train/data/validated/**

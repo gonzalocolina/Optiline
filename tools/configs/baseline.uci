@@ -1,7 +1,7 @@
 setoption name Hash value 16
 setoption name Threads value 1
 setoption name UseNNUE value true
-setoption name EvalFile value nets/nsceper1_simple1024_test80.bin
+setoption name EvalFile value nets/nsceper2_i8_kb1_1536_sb100_v2.bin
 setoption name UsePolicy value false
 setoption name UseSearchController value false
 setoption name UseTT value true

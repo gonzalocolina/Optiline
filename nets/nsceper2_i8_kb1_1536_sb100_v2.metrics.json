@@ -1,0 +1,42 @@
+{
+  "format": "NSCEPER2 v2 (int8 w0, QA=127, pairwise_shift=7)",
+  "architecture": "layered kb1 x 1536 -> pairwise 768 -> 16 -> 32 -> 1 (8 output buckets)",
+  "graph": "kb_layered_i8",
+  "trainer": "train/bullet_nsce_kb_binpack.rs",
+  "runner": "train/run_bullet_binpack.sh",
+  "lr": 0.0005,
+  "lr_schedule": "warmup 1000 batches + cosine to 0.0005*0.3^5",
+  "batch": 16384,
+  "superbatches": 100,
+  "positions": 10000793600,
+  "wdl": 0.0,
+  "filter": "legacy:10000",
+  "dataset": "linrock/test80-2024 01-jan..06-jun 2tb7p.min-v2.v6 (shuffled, val=2023-11)",
+  "val_loss_score_50k": 0.008198,
+  "mae_cp_500_50k": 89.07,
+  "raw_bytes": 1398388,
+  "gzip9_bytes": 1027749,
+  "sha256": "fe318e2f6e09533c6c978c506391588230745ba98eca55d84383ff0f2f43a9d5",
+  "ft_permutation": "jaccard_greedy (4000 FENs: 4-chunk nonzero 69.6% -> 51.4%)",
+  "export": {
+    "n": 2000,
+    "int_mismatches": 0,
+    "float_mean_cp": 4.54,
+    "float_p99_cp": 25.19,
+    "float_max_cp": 184.46,
+    "l1_alive": [14, 16, 16, 16, 16, 16, 16, 14]
+  },
+  "use_extras": false,
+  "speed": {
+    "avx2_nps": 1470000,
+    "avx2_vs_simple1024": "85%",
+    "wasm_simd128_nps": 938000,
+    "wasm_vs_simple1024": "77%"
+  },
+  "vs_simple1024_test80": {
+    "nodes_20k_400g": "+41.9 +/- 19.6 Elo (LOS 100.0%, 196-56-148)",
+    "st_100ms_400g": "+23.5 +/- 13.8 Elo (LOS 99.96%, 190-47-163)",
+    "report": "experiments/20261213_i8_kb1_1536_sb100_v2/report.md",
+    "eval_opt_report": "experiments/20261222_per2_eval_opt/match_st100ms_400g/report.md"
+  }
+}

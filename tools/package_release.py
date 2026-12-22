@@ -40,7 +40,7 @@ TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?$")
 # Default UCI EvalFile plus the promoted baseline network.
 RELEASE_NETS = (
     Path("nets/nnue_trained.bin"),
-    Path("nets/nsceper1_simple1024_test80.bin"),
+    Path("nets/nsceper2_i8_kb1_1536_sb100_v2.bin"),
 )
 RELEASE_CONFIG = Path("tools/configs/baseline.uci")
 # Measured strength of the version being released; it names the release.
