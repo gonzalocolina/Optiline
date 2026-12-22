@@ -2,8 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
-#include <iostream>
 #include <mutex>
 
 namespace nsce {
@@ -112,13 +112,13 @@ void init_magic(Square square, const int deltas[4][2], Bitboard magic_number, bb
   do {
     const unsigned index = static_cast<unsigned>((subset * magic_number) >> shift);
     if (index >= Size) {
-      std::cerr << "nsce: slider magic index out of range on square " << static_cast<int>(square) << '\n';
+      std::fprintf(stderr, "nsce: slider magic index out of range on square %d\n", static_cast<int>(square));
       std::exit(1);
     }
     const Bitboard attack = sliding_attacks(square, subset, deltas);
     if (seen[index]) {
       if (used[index] != attack) {
-        std::cerr << "nsce: slider magic collision on square " << static_cast<int>(square) << '\n';
+        std::fprintf(stderr, "nsce: slider magic collision on square %d\n", static_cast<int>(square));
         std::exit(1);
       }
     } else {

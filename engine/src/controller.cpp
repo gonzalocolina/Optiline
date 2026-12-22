@@ -1,9 +1,19 @@
 #include "nsce/controller.hpp"
 
 #include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace nsce {
+
+SearchController::~SearchController() {
+  if (telemetry_) {
+    std::fclose(telemetry_);
+    telemetry_ = nullptr;
+  }
+}
 
 SearchController& SearchController::instance() {
   static SearchController c;
@@ -28,26 +38,28 @@ bool SearchController::load_default() {
 }
 
 bool SearchController::load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
   char magic[8]{};
-  in.read(magic, 8);
-  const bool v2 = std::strncmp(magic, "NSCECTL2", 8) == 0;
-  if (!v2 && std::strncmp(magic, "NSCECTRL", 8) != 0) return false;
-  in.read(reinterpret_cast<char*>(&w_depth), 4);
-  in.read(reinterpret_cast<char*>(&w_index), 4);
-  in.read(reinterpret_cast<char*>(&w_eval_gap), 4);
-  in.read(reinterpret_cast<char*>(&w_quiet), 4);
-  in.read(reinterpret_cast<char*>(&w_policy), 4);
-  in.read(reinterpret_cast<char*>(&bias), 4);
-  w_hist = w_improving = w_cut = w_see = 0;
-  if (v2) {
-    in.read(reinterpret_cast<char*>(&w_hist), 4);
-    in.read(reinterpret_cast<char*>(&w_improving), 4);
-    in.read(reinterpret_cast<char*>(&w_cut), 4);
-    in.read(reinterpret_cast<char*>(&w_see), 4);
+  if (std::fread(magic, 1, 8, f) != 8) {
+    std::fclose(f);
+    return false;
   }
-  if (!in) return false;
+  const bool v2 = std::strncmp(magic, "NSCECTL2", 8) == 0;
+  if (!v2 && std::strncmp(magic, "NSCECTRL", 8) != 0) {
+    std::fclose(f);
+    return false;
+  }
+  bool ok = std::fread(&w_depth, 4, 1, f) == 1 && std::fread(&w_index, 4, 1, f) == 1 &&
+            std::fread(&w_eval_gap, 4, 1, f) == 1 && std::fread(&w_quiet, 4, 1, f) == 1 &&
+            std::fread(&w_policy, 4, 1, f) == 1 && std::fread(&bias, 4, 1, f) == 1;
+  w_hist = w_improving = w_cut = w_see = 0;
+  if (ok && v2) {
+    ok = std::fread(&w_hist, 4, 1, f) == 1 && std::fread(&w_improving, 4, 1, f) == 1 &&
+         std::fread(&w_cut, 4, 1, f) == 1 && std::fread(&w_see, 4, 1, f) == 1;
+  }
+  std::fclose(f);
+  if (!ok) return false;
   loaded_ = true;
   enabled_ = true;
   return true;
@@ -55,11 +67,14 @@ bool SearchController::load(const std::string& path) {
 
 void SearchController::set_telemetry(const std::string& path) {
   std::lock_guard<std::mutex> lock(telemetry_mu_);
-  if (telemetry_.is_open()) telemetry_.close();
+  if (telemetry_) {
+    std::fclose(telemetry_);
+    telemetry_ = nullptr;
+  }
   telemetry_enabled_ = false;
   if (!path.empty() && path != "<empty>") {
-    telemetry_.open(path, std::ios::app);
-    telemetry_enabled_ = telemetry_.is_open();
+    telemetry_ = std::fopen(path.c_str(), "a");
+    telemetry_enabled_ = telemetry_ != nullptr;
   }
 }
 
@@ -68,10 +83,9 @@ bool SearchController::telemetry_open() const { return telemetry_enabled_.load(s
 void SearchController::log_decision(uint64_t key, int depth, int move_index, int reduce, int score, bool cutoff,
                                     int hist, bool improving, bool cut_node, bool quiet, bool researched) {
   std::lock_guard<std::mutex> lock(telemetry_mu_);
-  if (!telemetry_.is_open()) return;
-  telemetry_ << std::hex << key << std::dec << ',' << depth << ',' << move_index << ',' << reduce << ',' << score
-             << ',' << (cutoff ? 1 : 0) << ',' << hist << ',' << (improving ? 1 : 0) << ',' << (cut_node ? 1 : 0)
-             << ',' << (quiet ? 1 : 0) << ',' << (researched ? 1 : 0) << '\n';
+  if (!telemetry_) return;
+  std::fprintf(telemetry_, "%" PRIx64 ",%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", key, depth, move_index, reduce, score,
+               cutoff ? 1 : 0, hist, improving ? 1 : 0, cut_node ? 1 : 0, quiet ? 1 : 0, researched ? 1 : 0);
 }
 
 int SearchController::reduction_delta(int depth, int move_index, int static_eval, int alpha, int beta, bool is_quiet,

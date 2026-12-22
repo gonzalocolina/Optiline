@@ -34,9 +34,9 @@ build_wasm() {
   srcs=$(ls "$ROOT"/engine/src/*.cpp | grep -v '/main.cpp$')
   cd build-per2-wasm
   printf '#include <cstdint>\nnamespace nsce { void prefetch_position_key(std::uint64_t) {} }\n' > stub_prefetch.cpp
-  local flags=(-std=c++20 -msimd128 -ffp-contract=off -fwasm-exceptions -DNDEBUG -I"$ROOT/engine/include")
+  local flags=(-std=c++20 -msimd128 -ffp-contract=off -fwasm-exceptions -fno-rtti -DNDEBUG -I"$ROOT/engine/include")
   local link=(-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=8388608 -sENVIRONMENT=node -sNODERAWFS=1)
-  nice -n 15 em++ -O2 "${flags[@]}" '-DNSCE_VERSION="wasm-test"' -I"$g/include" -I"$g" \
+  nice -n 15 em++ -O2 "${flags[@]}" -DGTEST_HAS_RTTI=0 '-DNSCE_VERSION="wasm-test"' -I"$g/include" -I"$g" \
     "$g/src/gtest-all.cc" "$g/src/gtest_main.cc" "$ROOT/engine/tests/test_nnue_per2.cpp" \
     "$ROOT"/engine/src/{bitboard,board,movegen,zobrist,nnue,nnue_per2,eval}.cpp stub_prefetch.cpp \
     -o per2_tests.js "${link[@]}"

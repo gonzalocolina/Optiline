@@ -4,11 +4,20 @@
 #include "nsce/context.hpp"
 #include "nsce/search.hpp"
 
-#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace nsce {
+
+struct UciCursor {
+  std::string_view line;
+  std::size_t pos = 0;
+
+  bool next(std::string& out);
+  bool next_int(int& out);
+  bool next_i64(int64_t& out);
+};
 
 class Uci {
  public:
@@ -20,9 +29,9 @@ class Uci {
  private:
   void stop_search();
   void handle_command(const std::string& line);
-  void handle_position(std::istringstream& is);
-  void handle_go(std::istringstream& is);
-  void handle_setoption(std::istringstream& is);
+  void handle_position(UciCursor& is);
+  void handle_go(UciCursor& is);
+  void handle_setoption(UciCursor& is);
 
   EngineContext context_;
   Position pos_;

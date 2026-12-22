@@ -11,7 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -280,7 +280,7 @@ class Search {
   std::size_t helper_completed_ = 0;
   bool helper_exit_ = false;
   std::mutex leaf_mutex_;
-  std::unique_ptr<std::ofstream> leaf_stream_;
+  std::FILE* leaf_file_ = nullptr;
 };
 
 }  // namespace nsce

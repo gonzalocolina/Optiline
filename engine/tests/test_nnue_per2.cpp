@@ -705,3 +705,24 @@ TEST_F(Per2Test, LazyMultiPlySkipMatchesReference) {
     expect_matches_reference(nnue, pos, flat, "lazy_root");
   }
 }
+
+TEST_F(Per2Test, LoadFromMemoryMatchesFile) {
+  const Per2Flat flat = random_per2(1, 128, kLayout10, 99);
+  const auto path = temp_net("nsce_per2_mem_test.bin");
+  write_per2(path, flat);
+  std::ifstream in(path, std::ios::binary);
+  ASSERT_TRUE(in.good());
+  const std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::filesystem::remove(path);
+
+  Nnue nnue;
+  ASSERT_FALSE(nnue.load_from_memory(nullptr, 0));
+  ASSERT_FALSE(nnue.load_from_memory(raw.data(), raw.size() - 1));
+  ASSERT_TRUE(nnue.load_from_memory(raw.data(), raw.size()));
+  Position pos;
+  pos.set_nnue(&nnue);
+  for (const char* fen : kWalkFens) {
+    pos.set_fen(fen);
+    expect_matches_reference(nnue, pos, flat, "mem");
+  }
+}

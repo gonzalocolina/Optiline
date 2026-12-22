@@ -2,9 +2,10 @@
 #include "nsce/uci.hpp"
 
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <string>
 
 #if defined(_WIN32)
@@ -18,8 +19,7 @@ int main(int argc, char** argv) {
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
-  std::ios::sync_with_stdio(false);
-  std::cout.setf(std::ios::unitbuf);
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   Uci uci;
 
   if (argc > 1) {
@@ -37,7 +37,8 @@ int main(int argc, char** argv) {
       uint64_t nodes = perft(pos, depth);
       auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - start);
-      std::cout << "perft(" << depth << ") = " << nodes << " time " << elapsed.count() << " ms\n";
+      std::printf("perft(%d) = %" PRIu64 " time %lld ms\n", depth, nodes,
+                  static_cast<long long>(elapsed.count()));
       return 0;
     }
   }

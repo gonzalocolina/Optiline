@@ -4,10 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <sstream>
 #include <stdexcept>
 
 namespace nsce {
@@ -193,12 +192,29 @@ void Position::set_startpos() {
 
 void Position::set_fen(const std::string& fen) {
   clear();
-  std::istringstream ss(fen);
-  std::string board, stm, castle, ep;
+  auto next_tok = [&](std::size_t& pos, std::string& out) -> bool {
+    while (pos < fen.size() && std::isspace(static_cast<unsigned char>(fen[pos]))) ++pos;
+    if (pos >= fen.size()) return false;
+    const std::size_t start = pos;
+    while (pos < fen.size() && !std::isspace(static_cast<unsigned char>(fen[pos]))) ++pos;
+    out.assign(fen, start, pos - start);
+    return true;
+  };
+  auto parse_int = [](const std::string& s, int& out) -> bool {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<int>(v);
+    return true;
+  };
+  std::size_t pos = 0;
+  std::string board, stm, castle, ep, hm_s, fm_s;
   int parsed_halfmove = 0;
   int parsed_fullmove = 1;
-  if (!(ss >> board >> stm >> castle >> ep >> parsed_halfmove >> parsed_fullmove) || board.empty() ||
-      parsed_halfmove < 0 || parsed_fullmove < 1)
+  if (!next_tok(pos, board) || !next_tok(pos, stm) || !next_tok(pos, castle) || !next_tok(pos, ep) ||
+      !next_tok(pos, hm_s) || !next_tok(pos, fm_s) || !parse_int(hm_s, parsed_halfmove) ||
+      !parse_int(fm_s, parsed_fullmove) || board.empty() || parsed_halfmove < 0 || parsed_fullmove < 1)
     throw std::runtime_error("invalid fen fields");
   if (stm != "w" && stm != "b") throw std::runtime_error("invalid fen side");
 
@@ -251,7 +267,8 @@ void Position::set_fen(const std::string& fen) {
 }
 
 std::string Position::fen() const {
-  std::ostringstream ss;
+  std::string out;
+  out.reserve(96);
   for (int r = 7; r >= 0; --r) {
     int empty = 0;
     for (int f = 0; f < 8; ++f) {
@@ -260,25 +277,28 @@ std::string Position::fen() const {
         ++empty;
       } else {
         if (empty) {
-          ss << empty;
+          out += static_cast<char>('0' + empty);
           empty = 0;
         }
-        ss << PieceChars[pc];
+        out += PieceChars[pc];
       }
     }
-    if (empty) ss << empty;
-    if (r) ss << '/';
+    if (empty) out += static_cast<char>('0' + empty);
+    if (r) out += '/';
   }
-  ss << (side_ == WHITE ? " w " : " b ");
-  std::string cr;
-  if (castling_ & WHITE_OO) cr += 'K';
-  if (castling_ & WHITE_OOO) cr += 'Q';
-  if (castling_ & BLACK_OO) cr += 'k';
-  if (castling_ & BLACK_OOO) cr += 'q';
-  ss << (cr.empty() ? "-" : cr) << ' ';
-  ss << (ep_square_ == SQ_NONE ? "-" : square_to_string(ep_square_)) << ' ';
-  ss << halfmove_ << ' ' << fullmove_;
-  return ss.str();
+  out += (side_ == WHITE ? " w " : " b ");
+  const std::size_t cr_start = out.size();
+  if (castling_ & WHITE_OO) out += 'K';
+  if (castling_ & WHITE_OOO) out += 'Q';
+  if (castling_ & BLACK_OO) out += 'k';
+  if (castling_ & BLACK_OOO) out += 'q';
+  if (out.size() == cr_start) out += '-';
+  out += ' ';
+  out += (ep_square_ == SQ_NONE ? "-" : square_to_string(ep_square_));
+  char tail[32];
+  std::snprintf(tail, sizeof(tail), " %d %d", halfmove_, fullmove_);
+  out += tail;
+  return out;
 }
 
 Key Position::compute_key() const {
@@ -571,7 +591,7 @@ void Position::do_move(Move m, StateInfo& st) {
   history_keys_.push_back(key_);
 #ifndef NDEBUG
   if (predicted != key_) {
-    std::cerr << "prefetch key mismatch\n";
+    std::fprintf(stderr, "prefetch key mismatch\n");
     std::abort();
   }
 #endif

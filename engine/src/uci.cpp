@@ -11,11 +11,13 @@
 #include "nsce/zobrist.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
-#include <iostream>
 #include <mutex>
-#include <sstream>
 #include <string>
 
 #ifndef NSCE_VERSION
@@ -23,6 +25,53 @@
 #endif
 
 namespace nsce {
+
+bool UciCursor::next(std::string& out) {
+  while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+  if (pos >= line.size()) return false;
+  const std::size_t start = pos;
+  while (pos < line.size() && !std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+  out.assign(line.data() + start, pos - start);
+  return true;
+}
+
+bool UciCursor::next_int(int& out) {
+  std::string tok;
+  if (!next(tok)) return false;
+  char* end = nullptr;
+  const long v = std::strtol(tok.c_str(), &end, 10);
+  if (!end || end == tok.c_str()) return false;
+  out = static_cast<int>(v);
+  return true;
+}
+
+bool UciCursor::next_i64(int64_t& out) {
+  std::string tok;
+  if (!next(tok)) return false;
+  char* end = nullptr;
+  const long long v = std::strtoll(tok.c_str(), &end, 10);
+  if (!end || end == tok.c_str()) return false;
+  out = static_cast<int64_t>(v);
+  return true;
+}
+
+namespace {
+bool read_stdin_line(std::string& out) {
+  out.clear();
+  char buf[512];
+  bool any = false;
+  while (std::fgets(buf, sizeof(buf), stdin)) {
+    any = true;
+    const std::size_t n = std::char_traits<char>::length(buf);
+    if (n > 0 && buf[n - 1] == '\n') {
+      out.append(buf, n - 1);
+      return true;
+    }
+    out.append(buf, n);
+  }
+  return any;
+}
+}  // namespace
 
 Uci::Uci() {
   init_bitboards();
@@ -51,7 +100,7 @@ void Uci::stop_search() {
 
 void Uci::loop() {
   std::string line;
-  while (std::getline(std::cin, line)) {
+  while (read_stdin_line(line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
     handle_command(line);
@@ -61,42 +110,48 @@ void Uci::loop() {
 }
 
 void Uci::handle_command(const std::string& line) {
-  std::istringstream is(line);
+  UciCursor is{line, 0};
   std::string token;
-  is >> token;
+  is.next(token);
 
   if (token == "uci") {
-    std::cout << "id name NSCE " << NSCE_VERSION << "\n";
-    std::cout << "id author Gonzalo\n";
-    std::cout << "option name Hash type spin default 16 min 1 max 4096\n";
-    std::cout << "option name Clear Hash type button\n";
-    std::cout << "option name Threads type spin default 1 min 1 max 64\n";
-    std::cout << "option name MoveOverhead type spin default 10 min 0 max 5000\n";
-    std::cout << "option name UseNNUE type check default true\n";
-    std::cout << "option name UsePolicy type check default false\n";
-    std::cout << "option name UseSearchController type check default false\n";
-    std::cout << "option name UseTT type check default true\n";
-    std::cout << "option name UseSEE type check default true\n";
-    std::cout << "option name UseLMR type check default true\n";
-    std::cout << "option name UseNullMove type check default true\n";
-    std::cout << "option name UseFutility type check default true\n";
-    std::cout << "option name UseLMP type check default true\n";
-    std::cout << "option name UseRazoring type check default true\n";
-    std::cout << "option name UseRFP type check default true\n";
-    std::cout << "option name UseProbCut type check default true\n";
-    std::cout << "option name UseExtras type check default true\n";
-    std::cout << "option name EvalScale type spin default 1000 min 250 max 4000\n";
+    std::printf(
+        "id name NSCE %s\n"
+        "id author Gonzalo\n"
+        "option name Hash type spin default 16 min 1 max 4096\n"
+        "option name Clear Hash type button\n"
+        "option name Threads type spin default 1 min 1 max 64\n"
+        "option name MoveOverhead type spin default 10 min 0 max 5000\n"
+        "option name UseNNUE type check default true\n"
+        "option name UsePolicy type check default false\n"
+        "option name UseSearchController type check default false\n"
+        "option name UseTT type check default true\n"
+        "option name UseSEE type check default true\n"
+        "option name UseLMR type check default true\n"
+        "option name UseNullMove type check default true\n"
+        "option name UseFutility type check default true\n"
+        "option name UseLMP type check default true\n"
+        "option name UseRazoring type check default true\n"
+        "option name UseRFP type check default true\n"
+        "option name UseProbCut type check default true\n"
+        "option name UseExtras type check default true\n"
+        "option name EvalScale type spin default 1000 min 250 max 4000\n",
+        NSCE_VERSION);
 #if defined(NSCE_TUNE)
-    for (const std::string& line : tune_uci_lines(search_.tune())) std::cout << line << '\n';
+    for (const std::string& tune_line : tune_uci_lines(search_.tune())) std::printf("%s\n", tune_line.c_str());
 #endif
-    std::cout << "option name EvalFile type string default nets/nnue_trained.bin\n";
-    std::cout << "option name PolicyFile type string default <internal>\n";
-    std::cout << "option name ControllerFile type string default <internal>\n";
-    std::cout << "option name TelemetryFile type string default <empty>\n";
-    std::cout << "option name LeafTelemetryFile type string default <empty>\n";
-    std::cout << "uciok" << std::endl;
+    std::fputs(
+        "option name EvalFile type string default nets/nnue_trained.bin\n"
+        "option name PolicyFile type string default <internal>\n"
+        "option name ControllerFile type string default <internal>\n"
+        "option name TelemetryFile type string default <empty>\n"
+        "option name LeafTelemetryFile type string default <empty>\n"
+        "uciok\n",
+        stdout);
+    std::fflush(stdout);
   } else if (token == "isready") {
-    std::cout << "readyok" << std::endl;
+    std::puts("readyok");
+    std::fflush(stdout);
   } else if (token == "ucinewgame") {
     stop_search();
     pos_.set_startpos();
@@ -110,7 +165,8 @@ void Uci::handle_command(const std::string& line) {
     } catch (const std::exception& error) {
       pos_.set_fen(previous_fen);
       search_.set_position(pos_);
-      std::cout << "info string invalid position: " << error.what() << std::endl;
+      std::printf("info string invalid position: %s\n", error.what());
+      std::fflush(stdout);
     }
   } else if (token == "go") {
     handle_go(is);
@@ -124,70 +180,78 @@ void Uci::handle_command(const std::string& line) {
   } else if (token == "bench") {
     stop_search();
     int depth = 5;
-    is >> depth;
+    is.next_int(depth);
     bench(depth);
   } else if (token == "perft") {
     stop_search();
     int depth = 4;
-    is >> depth;
+    is.next_int(depth);
     auto t0 = std::chrono::steady_clock::now();
     uint64_t nodes = perft(pos_, depth);
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << "perft(" << depth << ") = " << nodes << " time " << ms << " ms" << std::endl;
+    std::printf("perft(%d) = %" PRIu64 " time %lld ms\n", depth, nodes, static_cast<long long>(ms));
+    std::fflush(stdout);
   } else if (token == "d") {
-    std::cout << pos_.fen() << std::endl;
+    const std::string f = pos_.fen();
+    std::puts(f.c_str());
+    std::fflush(stdout);
   } else if (token == "status") {
     MoveList list;
     generate_legal(pos_, list);
     if (list.size == 0) {
-      std::cout << (pos_.in_check() ? "checkmate" : "stalemate") << std::endl;
+      std::puts(pos_.in_check() ? "checkmate" : "stalemate");
     } else if (pos_.is_draw()) {
-      std::cout << "draw" << std::endl;
+      std::puts("draw");
     } else {
-      std::cout << "ongoing" << std::endl;
+      std::puts("ongoing");
     }
+    std::fflush(stdout);
   } else if (token == "legalmoves") {
     MoveList list;
     generate_legal(pos_, list);
-    std::cout << "legalmoves";
-    for (Move move : list) std::cout << ' ' << move_to_uci(move);
-    std::cout << std::endl;
+    std::fputs("legalmoves", stdout);
+    for (Move move : list) std::printf(" %s", move_to_uci(move).c_str());
+    std::putchar('\n');
+    std::fflush(stdout);
   } else if (token == "eval") {
     std::string mode;
-    is >> mode;
+    is.next(mode);
     if (mode == "details") {
-      std::cout << "eval " << evaluate(pos_) << " nnue " << evaluate_nnue(pos_) << " extras "
-                << applied_extras(pos_) << " simple " << simple_eval(pos_) << " use_extras "
-                << (pos_.use_extras() ? 1 : 0) << std::endl;
+      std::printf("eval %d nnue %d extras %d simple %d use_extras %d\n", evaluate(pos_), evaluate_nnue(pos_),
+                  applied_extras(pos_), simple_eval(pos_), pos_.use_extras() ? 1 : 0);
     } else {
-      std::cout << "eval " << evaluate(pos_) << std::endl;
+      std::printf("eval %d\n", evaluate(pos_));
     }
+    std::fflush(stdout);
   } else if (token == "hashfull") {
-    std::cout << "hashfull " << search_.hashfull() << std::endl;
+    std::printf("hashfull %d\n", search_.hashfull());
+    std::fflush(stdout);
   } else if (token == "quit") {
     stop_search();
   }
 }
 
-void Uci::handle_position(std::istringstream& is) {
+void Uci::handle_position(UciCursor& is) {
   std::string token;
-  is >> token;
+  is.next(token);
   if (token == "startpos") {
     pos_.set_startpos();
-    is >> token;  // optional "moves"
+    token.clear();
+    is.next(token);  // optional "moves"
   } else if (token == "fen") {
     std::string fen, part;
     // fen has 6 fields
-    for (int i = 0; i < 6 && is >> part; ++i) {
+    for (int i = 0; i < 6 && is.next(part); ++i) {
       if (i) fen += ' ';
       fen += part;
     }
     pos_.set_fen(fen);
-    is >> token;  // optional "moves"
+    token.clear();
+    is.next(token);  // optional "moves"
   }
 
   if (token == "moves") {
-    while (is >> token) {
+    while (is.next(token)) {
       Move m = parse_uci_move(pos_, token);
       if (!m) break;
       StateInfo st;
@@ -197,33 +261,33 @@ void Uci::handle_position(std::istringstream& is) {
   search_.set_position(pos_);
 }
 
-void Uci::handle_go(std::istringstream& is) {
+void Uci::handle_go(UciCursor& is) {
   stop_search();
   SearchLimits limits;
   std::string token;
-  while (is >> token) {
+  while (is.next(token)) {
     if (token == "depth")
-      is >> limits.depth;
+      is.next_int(limits.depth);
     else if (token == "nodes")
-      is >> limits.nodes;
+      is.next_i64(limits.nodes);
     else if (token == "movetime")
-      is >> limits.movetime_ms;
+      is.next_int(limits.movetime_ms);
     else if (token == "wtime")
-      is >> limits.wtime;
+      is.next_int(limits.wtime);
     else if (token == "btime")
-      is >> limits.btime;
+      is.next_int(limits.btime);
     else if (token == "winc")
-      is >> limits.winc;
+      is.next_int(limits.winc);
     else if (token == "binc")
-      is >> limits.binc;
+      is.next_int(limits.binc);
     else if (token == "movestogo")
-      is >> limits.movestogo;
+      is.next_int(limits.movestogo);
     else if (token == "infinite")
       limits.infinite = true;
     else if (token == "ponder")
       limits.ponder = true;
     else if (token == "searchmoves") {
-      while (is >> token) {
+      while (is.next(token)) {
         Move move = parse_uci_move(pos_, token);
         if (move) limits.searchmoves.push_back(move);
       }
@@ -240,19 +304,20 @@ void Uci::handle_go(std::istringstream& is) {
     SearchInfo info = search_.go_prepared(limits);
     static std::mutex io_mu;
     std::lock_guard<std::mutex> lock(io_mu);
-    std::cout << "bestmove " << (info.best_move ? move_to_uci(info.best_move) : "0000") << std::endl;
+    std::printf("bestmove %s\n", info.best_move ? move_to_uci(info.best_move).c_str() : "0000");
+    std::fflush(stdout);
   });
 }
 
-void Uci::handle_setoption(std::istringstream& is) {
+void Uci::handle_setoption(UciCursor& is) {
   std::string token, name, value;
-  is >> token;  // name
-  is >> name;
-  while (is >> token && token != "value") {
+  is.next(token);  // name
+  is.next(name);
+  while (is.next(token) && token != "value") {
     name += ' ';
     name += token;
   }
-  is >> value;
+  is.next(value);
   try {
     if (name == "Hash") {
       const auto hash = std::clamp<std::size_t>(std::stoul(value), 1, 4096);
@@ -304,7 +369,8 @@ void Uci::handle_setoption(std::istringstream& is) {
       context_.nnue.load_default_from_hce();
     } else {
       if (!context_.nnue.load(value)) {
-        std::cout << "info string error loading EvalFile " << value << std::endl;
+        std::printf("info string error loading EvalFile %s\n", value.c_str());
+        std::fflush(stdout);
         return;
       }
     }
@@ -316,13 +382,17 @@ void Uci::handle_setoption(std::istringstream& is) {
   } else if (name == "PolicyFile") {
     if (value == "<internal>" || value == "internal")
       context_.policy.load_default();
-    else if (!context_.policy.load(value))
-      std::cout << "info string error loading PolicyFile " << value << std::endl;
+    else if (!context_.policy.load(value)) {
+      std::printf("info string error loading PolicyFile %s\n", value.c_str());
+      std::fflush(stdout);
+    }
   } else if (name == "ControllerFile") {
     if (value == "<internal>" || value == "internal")
       context_.controller.load_default();
-    else if (!context_.controller.load(value))
-      std::cout << "info string error loading ControllerFile " << value << std::endl;
+    else if (!context_.controller.load(value)) {
+      std::printf("info string error loading ControllerFile %s\n", value.c_str());
+      std::fflush(stdout);
+    }
   } else if (name == "TelemetryFile") {
     context_.controller.set_telemetry(value);
   } else if (name == "LeafTelemetryFile") {
@@ -334,16 +404,19 @@ void Uci::handle_setoption(std::istringstream& is) {
     search_.clear_search_state();
 #endif
   } else {
-    std::cout << "info string unknown option " << name << std::endl;
+    std::printf("info string unknown option %s\n", name.c_str());
+    std::fflush(stdout);
   }
   } catch (const std::exception& error) {
-    std::cout << "info string invalid option " << name << ": " << error.what() << std::endl;
+    std::printf("info string invalid option %s: %s\n", name.c_str(), error.what());
+    std::fflush(stdout);
   }
 }
 
 void Uci::bench(int depth) {
   uint64_t nodes = search_.bench(depth);
-  std::cout << "Bench depth " << depth << ": " << nodes << " nodes" << std::endl;
+  std::printf("Bench depth %d: %" PRIu64 " nodes\n", depth, nodes);
+  std::fflush(stdout);
 }
 
 }  // namespace nsce

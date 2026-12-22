@@ -11,11 +11,11 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <iostream>
 #include <map>
 #include <mutex>
 #include <random>
@@ -107,7 +107,7 @@ constexpr std::size_t kWriteBufBytes = 1 << 20;
 
 struct Shared {
   std::mutex out_mutex;
-  std::ofstream out;
+  std::FILE* out = nullptr;
   std::vector<char> file_buf;
   std::atomic<uint64_t> games{0};
   std::atomic<uint64_t> positions{0};
@@ -116,9 +116,15 @@ struct Shared {
   std::atomic<bool> stop{false};
   std::map<uint64_t, std::vector<char>> ready;
   uint64_t next_write = 0;
+
+  ~Shared() {
+    if (out) std::fclose(out);
+  }
 };
 
-void flush_locked(Shared& shared) { shared.out.flush(); }
+void flush_locked(Shared& shared) {
+  if (shared.out) std::fflush(shared.out);
+}
 
 void commit_game(Shared& shared, uint64_t game_index, std::vector<char> payload) {
   std::lock_guard<std::mutex> lock(shared.out_mutex);
@@ -126,8 +132,8 @@ void commit_game(Shared& shared, uint64_t game_index, std::vector<char> payload)
   while (true) {
     auto found = shared.ready.find(shared.next_write);
     if (found == shared.ready.end()) break;
-    if (!found->second.empty())
-      shared.out.write(found->second.data(), static_cast<std::streamsize>(found->second.size()));
+    if (!found->second.empty() && shared.out)
+      std::fwrite(found->second.data(), 1, found->second.size(), shared.out);
     shared.ready.erase(found);
     ++shared.next_write;
   }
@@ -249,7 +255,7 @@ void worker(int index, const DatagenOptions& opt, Shared& shared) {
     }
 
     if (game_index > 0xFFFFFFu) {
-      std::cerr << "datagen: game id does not fit in extra[3]\n";
+      std::fputs("datagen: game id does not fit in extra[3]\n", stderr);
       shared.stop.store(true, std::memory_order_relaxed);
       commit_game(shared, game_index, {});
       break;
@@ -293,19 +299,19 @@ uint64_t run_datagen(const DatagenOptions& opt) {
   if (opt.eval_file.empty() || opt.eval_file == "internal" || opt.eval_file == "hce") {
     nnue.load_default_from_hce();
   } else if (!nnue.load(opt.eval_file)) {
-    std::cerr << "datagen: cannot load EvalFile " << opt.eval_file << '\n';
+    std::fprintf(stderr, "datagen: cannot load EvalFile %s\n", opt.eval_file.c_str());
     return 0;
   }
   nnue.set_enabled(true);
 
   Shared shared;
   shared.file_buf.resize(kWriteBufBytes);
-  shared.out.rdbuf()->pubsetbuf(shared.file_buf.data(), static_cast<std::streamsize>(shared.file_buf.size()));
-  shared.out.open(opt.output, std::ios::binary | std::ios::app);
+  shared.out = std::fopen(opt.output.c_str(), "ab");
   if (!shared.out) {
-    std::cerr << "datagen: cannot open " << opt.output << '\n';
+    std::fprintf(stderr, "datagen: cannot open %s\n", opt.output.c_str());
     return 0;
   }
+  std::setvbuf(shared.out, shared.file_buf.data(), _IOFBF, shared.file_buf.size());
 
   const int threads = std::max(1, opt.threads);
   std::vector<std::thread> pool;
@@ -318,11 +324,11 @@ uint64_t run_datagen(const DatagenOptions& opt) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const uint64_t positions = shared.positions.load();
     const uint64_t finished = shared.wins.load() + shared.draws.load() + shared.losses.load();
-    std::cerr << (final ? "datagen done: " : "datagen: ") << finished << " games (W " << shared.wins.load()
-              << " D " << shared.draws.load() << " L " << shared.losses.load() << ", discarded "
-              << shared.discarded.load() << "), " << positions << " positions, "
-              << static_cast<uint64_t>(positions / std::max(secs, 1e-9)) << " pos/s, "
-              << static_cast<uint64_t>(secs) << " s\n";
+    std::fprintf(stderr, "%s%" PRIu64 " games (W %" PRIu64 " D %" PRIu64 " L %" PRIu64 ", discarded %" PRIu64 "), %" PRIu64
+                         " positions, %" PRIu64 " pos/s, %" PRIu64 " s\n",
+                 final ? "datagen done: " : "datagen: ", finished, shared.wins.load(), shared.draws.load(),
+                 shared.losses.load(), shared.discarded.load(), positions,
+                 static_cast<uint64_t>(positions / std::max(secs, 1e-9)), static_cast<uint64_t>(secs));
   };
   while (shared.games.load() < static_cast<uint64_t>(opt.games)) {
     std::this_thread::sleep_for(std::chrono::seconds(5));

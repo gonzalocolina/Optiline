@@ -314,6 +314,37 @@ def permute_layered_blobs(
     return out
 
 
+# Unreachable feature indices within each 768-feature input bucket:
+# - own pawns (plane 0) and enemy pawns (plane 6) on rank 1 (0..7) and rank 8 (56..63)
+# - own king (plane 5) on files e-h (horizontally mirrored onto files a-d by per2_mirror)
+DEAD_W0_FEATURES: tuple[int, ...] = tuple(
+    sorted(
+        [p * 64 + sq for p in (0, 6) for sq in (*range(0, 8), *range(56, 64))]
+        + [5 * 64 + r * 8 + f for r in range(8) for f in range(4, 8)]
+    )
+)
+
+
+def zero_dead_w0_rows(shape: Shape, blobs: dict[str, bytes]) -> dict[str, bytes]:
+    """Zero the 64 mathematically unreachable feature rows per input bucket in w0.
+
+    These rows retain random initialization weights after training and are never
+    indexed at inference time; zeroing them is a bit-exact identity that saves
+    ~65 KB gzip on a 1536-wide int8 net.
+    """
+    row_bytes = shape.ft * (1 if shape.w0_bits == 8 else 2)
+    zeros = bytes(row_bytes)
+    buf = bytearray(blobs["w0"])
+    for b in range(shape.in_buckets):
+        base = b * FEATURES
+        for feat in DEAD_W0_FEATURES:
+            off = (base + feat) * row_bytes
+            buf[off : off + row_bytes] = zeros
+    out = dict(blobs)
+    out["w0"] = bytes(buf)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = parser.add_mutually_exclusive_group(required=True)
@@ -329,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--b0-mean", type=float, default=40.0, help="random: mean FT bias (lower = sparser)")
     parser.add_argument("--permute-fens", type=Path, help="cluster layered FT pairs using activations on these FENs")
     parser.add_argument("--permute-n", type=int, default=4000, help="number of FENs for --permute-fens")
+    parser.add_argument("--keep-dead-rows", action="store_true", help="do not zero unreachable w0 feature rows")
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -344,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
         blobs = random_blobs(shape, args.seed, args.b0_mean)
     if args.permute_fens:
         blobs = permute_layered_blobs(shape, blobs, args.permute_fens, max_fens=args.permute_n)
+    if not args.keep_dead_rows:
+        blobs = zero_dead_w0_rows(shape, blobs)
     write_per2(args.output, shape, blobs)
     arch = "layered" if shape.arch == 1 else "simple"
     print(

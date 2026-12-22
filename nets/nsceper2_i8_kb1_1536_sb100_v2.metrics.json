@@ -15,8 +15,9 @@
   "val_loss_score_50k": 0.008198,
   "mae_cp_500_50k": 89.07,
   "raw_bytes": 1398388,
-  "gzip9_bytes": 1027749,
-  "sha256": "fe318e2f6e09533c6c978c506391588230745ba98eca55d84383ff0f2f43a9d5",
+  "gzip9_bytes": 959843,
+  "dead_w0_rows_zeroed": 64,
+  "sha256": "e42518f6183c2b0541eda33ab5abdf5a39809e253c80a6ed33daa9723f249d95",
   "ft_permutation": "jaccard_greedy (4000 FENs: 4-chunk nonzero 69.6% -> 51.4%)",
   "export": {
     "n": 2000,

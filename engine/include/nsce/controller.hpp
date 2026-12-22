@@ -4,7 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <mutex>
 #include <string>
 
@@ -16,6 +16,7 @@ class Position;
 class SearchController {
  public:
   SearchController() = default;
+  ~SearchController();
   static SearchController& instance();
 
   bool load_default();
@@ -49,7 +50,7 @@ class SearchController {
   int bias = 0;
   bool loaded_ = false;
   bool enabled_ = true;
-  std::ofstream telemetry_;
+  std::FILE* telemetry_ = nullptr;
   std::mutex telemetry_mu_;
   std::atomic<bool> telemetry_enabled_{false};
 };

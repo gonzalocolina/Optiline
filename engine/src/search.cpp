@@ -8,9 +8,10 @@
 #include "nsce/tune.hpp"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -292,7 +293,13 @@ Search::Search() : main_worker_(std::make_unique<SearchWorker>()) {
   rebuild_lmr_tables();
 }
 
-Search::~Search() { stop_helper_pool(); }
+Search::~Search() {
+  stop_helper_pool();
+  if (leaf_file_) {
+    std::fclose(leaf_file_);
+    leaf_file_ = nullptr;
+  }
+}
 
 void Search::rebuild_lmr_tables() {
   const double qbase = tune_.lmr_quiet_base_x100 / 100.0;
@@ -344,22 +351,26 @@ void Search::clear_search_state() {
 
 void Search::set_leaf_telemetry(const std::string& path) {
   std::lock_guard<std::mutex> lock(leaf_mutex_);
-  leaf_stream_.reset();
+  if (leaf_file_) {
+    std::fclose(leaf_file_);
+    leaf_file_ = nullptr;
+  }
   if (!path.empty()) {
-    auto stream = std::make_unique<std::ofstream>(path, std::ios::app);
-    if (*stream) leaf_stream_ = std::move(stream);
+    leaf_file_ = std::fopen(path.c_str(), "a");
   }
 }
 
 void Search::record_leaf(const Position& pos, const char* site, int depth, int ply, int score) {
-  if (!leaf_stream_) return;
+  if (!leaf_file_) return;
   std::lock_guard<std::mutex> lock(leaf_mutex_);
-  if (!leaf_stream_) return;
-  *leaf_stream_ << "{\"fen\":\"" << pos.fen() << "\",\"site\":\"" << site << "\",\"depth\":" << depth
-                << ",\"ply\":" << ply << ",\"in_check\":" << (pos.in_check() ? 1 : 0)
-                << ",\"halfmove\":" << pos.halfmove_clock() << ",\"pieces\":" << popcount(pos.occupied())
-                << ",\"score_cp\":" << score << "}\n";
-  leaf_stream_->flush();
+  if (!leaf_file_) return;
+  const std::string f = pos.fen();
+  std::fprintf(leaf_file_,
+               "{\"fen\":\"%s\",\"site\":\"%s\",\"depth\":%d,\"ply\":%d,\"in_check\":%d,\"halfmove\":%d,"
+               "\"pieces\":%d,\"score_cp\":%d}\n",
+               f.c_str(), site, depth, ply, pos.in_check() ? 1 : 0, pos.halfmove_clock(), popcount(pos.occupied()),
+               score);
+  std::fflush(leaf_file_);
 }
 
 void Search::set_threads(int n) {
@@ -1210,9 +1221,11 @@ void Search::report_iteration(const SearchWorker& w, int depth, int score) const
     if (i) pv += ' ';
     pv += move_to_uci(w.root_pv[i]);
   }
-  std::cout << "info depth " << depth << " seldepth " << w.sel_depth << " score " << uci_score(score) << " nodes "
-            << nodes << " nps " << nps << " hashfull " << tt_.hashfull() << " time " << ms << " pv " << pv
-            << std::endl;
+  const std::string score_str = uci_score(score);
+  std::printf("info depth %d seldepth %d score %s nodes %" PRIu64 " nps %" PRIu64 " hashfull %d time %lld pv %s\n",
+              depth, w.sel_depth, score_str.c_str(), nodes, nps, tt_.hashfull(), static_cast<long long>(ms),
+              pv.c_str());
+  std::fflush(stdout);
 }
 
 bool Search::soft_time_exceeded(const SearchWorker& w, int stable_iterations, int score_drop) const {
@@ -1383,16 +1396,17 @@ SearchInfo Search::go_prepared(const SearchLimits& limits) {
     const double first_cut_pct =
         last_stats_.beta_cutoffs ? 100.0 * static_cast<double>(last_stats_.first_move_cutoffs) / last_stats_.beta_cutoffs
                                  : 0.0;
-    std::cout << "info string stats qnodes_pct " << qnode_pct << " evals " << last_stats_.evaluations << " tt "
-              << last_stats_.tt_hits << '/' << last_stats_.tt_probes << " tt_cutoffs " << last_stats_.tt_cutoffs
-              << " first_cut_pct " << first_cut_pct << " lmr " << last_stats_.lmr_attempts << " researches "
-              << last_stats_.lmr_researches << " se " << last_stats_.singular_extensions << '/'
-              << last_stats_.singular_attempts << " null " << last_stats_.null_cutoffs << '/'
-              << last_stats_.null_attempts << " rfp " << last_stats_.rfp_cutoffs << " razor "
-              << last_stats_.razor_cutoffs << '/' << last_stats_.razor_attempts << " probcut "
-              << last_stats_.probcut_cutoffs << '/' << last_stats_.probcut_attempts << " futility "
-              << last_stats_.futility_prunes << " lmp " << last_stats_.lmp_prunes << " see_prunes "
-              << last_stats_.see_search_prunes << std::endl;
+    std::printf("info string stats qnodes_pct %g evals %" PRIu64 " tt %" PRIu64 "/%" PRIu64 " tt_cutoffs %" PRIu64
+                " first_cut_pct %g lmr %" PRIu64 " researches %" PRIu64 " se %" PRIu64 "/%" PRIu64 " null %" PRIu64
+                "/%" PRIu64 " rfp %" PRIu64 " razor %" PRIu64 "/%" PRIu64 " probcut %" PRIu64 "/%" PRIu64
+                " futility %" PRIu64 " lmp %" PRIu64 " see_prunes %" PRIu64 "\n",
+                qnode_pct, last_stats_.evaluations, last_stats_.tt_hits, last_stats_.tt_probes, last_stats_.tt_cutoffs,
+                first_cut_pct, last_stats_.lmr_attempts, last_stats_.lmr_researches, last_stats_.singular_extensions,
+                last_stats_.singular_attempts, last_stats_.null_cutoffs, last_stats_.null_attempts,
+                last_stats_.rfp_cutoffs, last_stats_.razor_cutoffs, last_stats_.razor_attempts,
+                last_stats_.probcut_cutoffs, last_stats_.probcut_attempts, last_stats_.futility_prunes,
+                last_stats_.lmp_prunes, last_stats_.see_search_prunes);
+    std::fflush(stdout);
   }
 #endif
 

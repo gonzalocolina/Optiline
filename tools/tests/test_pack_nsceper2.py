@@ -136,6 +136,28 @@ class PackTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack.pack_from_quantised(b"\0" * 4096)
 
+    def test_zero_dead_w0_rows(self) -> None:
+        self.assertEqual(len(pack.DEAD_W0_FEATURES), 64)
+        for w0_bits in (8, 16):
+            shape = pack.Shape(1, 64, pack.LAYOUTS["kb4"], w0_bits=w0_bits)
+            blobs = fake_blobs(shape)
+            cleaned = pack.zero_dead_w0_rows(shape, blobs)
+            row_bytes = shape.ft * (1 if w0_bits == 8 else 2)
+            zeros = bytes(row_bytes)
+            dead_set = set(pack.DEAD_W0_FEATURES)
+            for b in range(shape.in_buckets):
+                for feat in range(pack.FEATURES):
+                    off = (b * pack.FEATURES + feat) * row_bytes
+                    got_row = cleaned["w0"][off : off + row_bytes]
+                    orig_row = blobs["w0"][off : off + row_bytes]
+                    if feat in dead_set:
+                        self.assertEqual(got_row, zeros)
+                    else:
+                        self.assertEqual(got_row, orig_row)
+            for name, _ in shape.blocks():
+                if name != "w0":
+                    self.assertEqual(cleaned[name], blobs[name])
+
 
 @unittest.skipUnless(HAVE_NUMPY, "numpy (use .venv/bin/python)")
 class ReferenceTest(unittest.TestCase):

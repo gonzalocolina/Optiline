@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <iosfwd>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -177,6 +177,7 @@ class Nnue {
   static Nnue& instance();
 
   bool load(const std::string& path);
+  bool load_from_memory(const uint8_t* data, std::size_t size);
   bool load_default_from_hce();  // PST-distilled linear init (no external file)
   bool enabled() const { return net_.loaded; }
   bool uses_king_buckets() const { return net_.loaded && (net_.halfkp || net_.kat); }
@@ -208,7 +209,8 @@ class Nnue {
   void refresh_perspective(const Position& pos, NnueAccumulator& acc, Color perspective) const;
 
   // NSCEPER2 (nnue_per2.cpp).
-  bool load_per2(std::ifstream& in, const std::string& path);
+  bool load_per2(std::FILE* in, uint64_t file_size);
+  bool load_per2_bytes(const uint8_t* body, std::size_t body_len);
   void per2_set_king(NnueAccumulator& acc, Color perspective, Square king) const;
   void per2_add(NnueAccumulator& acc, Piece pc, Square sq) const;
   void per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const;

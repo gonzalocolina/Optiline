@@ -4,8 +4,9 @@
 #include "nsce/eval.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fstream>
 
 namespace nsce {
 namespace {
@@ -47,14 +48,14 @@ bool PolicyNet::load_default() {
 }
 
 bool PolicyNet::load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
   char magic[8]{};
-  in.read(magic, 8);
-  if (std::strncmp(magic, "NSCEPOLY", 8) != 0) return false;
-  for (int pc = 0; pc < 12; ++pc) in.read(reinterpret_cast<char*>(w_piece_to[pc].data()), 64 * 2);
-  for (int f = 0; f < 64; ++f) in.read(reinterpret_cast<char*>(w_from_to[f].data()), 64 * 2);
-  if (!in) return false;
+  bool ok = std::fread(magic, 1, 8, f) == 8 && std::strncmp(magic, "NSCEPOLY", 8) == 0;
+  for (int pc = 0; ok && pc < 12; ++pc) ok = std::fread(w_piece_to[pc].data(), 2, 64, f) == 64;
+  for (int sq = 0; ok && sq < 64; ++sq) ok = std::fread(w_from_to[sq].data(), 2, 64, f) == 64;
+  std::fclose(f);
+  if (!ok) return false;
   loaded_ = true;
   enabled_ = true;
   return true;

@@ -2,7 +2,8 @@
 
 #include "nsce/movegen.hpp"
 
-#include <iostream>
+#include <cinttypes>
+#include <cstdio>
 
 namespace nsce {
 
@@ -31,10 +32,11 @@ void perft_divide(Position& pos, int depth) {
     pos.do_move(list.moves[i], st);
     uint64_t n = depth <= 1 ? 1 : perft(pos, depth - 1);
     pos.undo_move(list.moves[i], st);
-    std::cout << move_to_uci(list.moves[i]) << ": " << n << '\n';
+    std::printf("%s: %" PRIu64 "\n", move_to_uci(list.moves[i]).c_str(), n);
     total += n;
   }
-  std::cout << "Total: " << total << std::endl;
+  std::printf("Total: %" PRIu64 "\n", total);
+  std::fflush(stdout);
 }
 
 }  // namespace nsce

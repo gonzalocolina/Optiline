@@ -30,8 +30,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
+#include <cstdio>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -692,12 +691,29 @@ std::vector<int16_t> chunks_to_pairs(const int8_t* w, int n) {
   return out;
 }
 
-template <typename T>
-bool read_vec(std::ifstream& in, std::vector<T>& v, std::size_t n) {
-  v.resize(n);
-  in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T)));
-  return static_cast<bool>(in);
-}
+struct MemReader {
+  const uint8_t* ptr;
+  std::size_t rem;
+
+  bool read(void* dst, std::size_t n) {
+    if (n > rem) return false;
+    std::memcpy(dst, ptr, n);
+    ptr += n;
+    rem -= n;
+    return true;
+  }
+
+  template <typename T>
+  bool read_vec(std::vector<T>& v, std::size_t n) {
+    const std::size_t bytes = n * sizeof(T);
+    if (bytes > rem) return false;
+    v.resize(n);
+    std::memcpy(v.data(), ptr, bytes);
+    ptr += bytes;
+    rem -= bytes;
+    return true;
+  }
+};
 
 }  // namespace
 
@@ -708,12 +724,19 @@ std::array<uint8_t, 64> per2_expand_layout(const std::array<uint8_t, 32>& layout
   return expanded;
 }
 
-bool Nnue::load_per2(std::ifstream& in, const std::string& path) {
+bool Nnue::load_per2(std::FILE* in, uint64_t file_size) {
+  if (file_size < 8) return false;
+  const std::size_t body_len = static_cast<std::size_t>(file_size - 8);
+  std::vector<uint8_t> buf(body_len);
+  if (body_len > 0 && std::fread(buf.data(), 1, body_len, in) != body_len) return false;
+  return load_per2_bytes(buf.data(), body_len);
+}
+
+bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
+  MemReader in{body, body_len};
   int32_t h[11]{};
-  in.read(reinterpret_cast<char*>(h), sizeof(h));
   std::array<uint8_t, 32> layout{};
-  in.read(reinterpret_cast<char*>(layout.data()), 32);
-  if (!in) return false;
+  if (!in.read(h, sizeof(h)) || !in.read(layout.data(), 32)) return false;
   const int version = h[0], arch = h[1], ft = h[2], in_buckets = h[3], out_buckets = h[4];
   const int l2 = h[5], l3 = h[6], qa = h[7], qb = h[8], scale = h[9], shift = h[10];
   if ((version != 1 && version != 2) || (arch != 0 && arch != 1)) return false;
@@ -735,15 +758,13 @@ bool Nnue::load_per2(std::ifstream& in, const std::string& path) {
     return false;
   }
 
-  const uintmax_t ftu = static_cast<uintmax_t>(ft);
-  const uintmax_t obu = static_cast<uintmax_t>(out_buckets);
-  const uintmax_t w0_bytes = static_cast<uintmax_t>(in_buckets) * NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2);
-  uintmax_t expected = 8 + sizeof(h) + 32 + w0_bytes + ftu * 2;
-  expected += layered ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * kL2 * 4 + obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
-                      : obu * 2 * ftu * 2 + obu * 4;
-  std::error_code size_error;
-  const uintmax_t file_size = std::filesystem::file_size(path, size_error);
-  if (size_error || file_size != expected) return false;
+  const uint64_t ftu = static_cast<uint64_t>(ft);
+  const uint64_t obu = static_cast<uint64_t>(out_buckets);
+  const uint64_t w0_bytes = static_cast<uint64_t>(in_buckets) * NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2);
+  uint64_t expected_body = sizeof(h) + 32 + w0_bytes + ftu * 2;
+  expected_body += layered ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * kL2 * 4 + obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
+                           : obu * 2 * ftu * 2 + obu * 4;
+  if (body_len != expected_body) return false;
 
   NnueNet next{};
   next.per1 = true;
@@ -761,27 +782,25 @@ bool Nnue::load_per2(std::ifstream& in, const std::string& path) {
   next.per2_bucket = per2_expand_layout(layout);
   const std::size_t w0_count = static_cast<std::size_t>(in_buckets) * NnueNet::kFeatures * ft;
   if (i8_w0) {
-    if (!read_vec(in, next.per2_w0_i8, w0_count)) return false;
+    if (!in.read_vec(next.per2_w0_i8, w0_count)) return false;
   } else {
-    if (!read_vec(in, next.per2_w0, w0_count)) return false;
+    if (!in.read_vec(next.per2_w0, w0_count)) return false;
   }
-  in.read(reinterpret_cast<char*>(next.per1_b0.data()), static_cast<std::streamsize>(ft * 2));
-  if (!in) return false;
+  if (!in.read(next.per1_b0.data(), static_cast<std::size_t>(ft) * 2)) return false;
   if (!layered) {
-    if (!read_vec(in, next.per1_simple_w1, static_cast<std::size_t>(out_buckets) * 2 * ft)) return false;
-    in.read(reinterpret_cast<char*>(next.per1_simple_b1.data()), out_buckets * 4);
-    if (!in) return false;
+    if (!in.read_vec(next.per1_simple_w1, static_cast<std::size_t>(out_buckets) * 2 * ft)) return false;
+    if (!in.read(next.per1_simple_b1.data(), static_cast<std::size_t>(out_buckets) * 4)) return false;
     next.per1_fast = qa <= 255 && std::all_of(next.per1_simple_w1.begin(), next.per1_simple_w1.end(),
                                               [](int16_t w) { return w >= -127 && w <= 127; });
   } else {
     std::vector<int8_t> l1w_file;
     std::vector<float> l2w_file;
-    if (!read_vec(in, l1w_file, static_cast<std::size_t>(out_buckets) * kL2 * ft) ||
-        !read_vec(in, next.per2_l1b, static_cast<std::size_t>(out_buckets) * kL2) ||
-        !read_vec(in, l2w_file, static_cast<std::size_t>(out_buckets) * kL3 * kL2) ||
-        !read_vec(in, next.per2_l2b, static_cast<std::size_t>(out_buckets) * kL3) ||
-        !read_vec(in, next.per2_l3w, static_cast<std::size_t>(out_buckets) * kL3) ||
-        !read_vec(in, next.per2_l3b, static_cast<std::size_t>(out_buckets)))
+    if (!in.read_vec(l1w_file, static_cast<std::size_t>(out_buckets) * kL2 * ft) ||
+        !in.read_vec(next.per2_l1b, static_cast<std::size_t>(out_buckets) * kL2) ||
+        !in.read_vec(l2w_file, static_cast<std::size_t>(out_buckets) * kL3 * kL2) ||
+        !in.read_vec(next.per2_l2b, static_cast<std::size_t>(out_buckets) * kL3) ||
+        !in.read_vec(next.per2_l3w, static_cast<std::size_t>(out_buckets) * kL3) ||
+        !in.read_vec(next.per2_l3b, static_cast<std::size_t>(out_buckets)))
       return false;
     // [bucket][output][input] -> [bucket][input / 4][output][input % 4]
     next.per2_l1w.resize(l1w_file.size());

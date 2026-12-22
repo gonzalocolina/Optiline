@@ -6,9 +6,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <utility>
 
 #if defined(__AVX2__)
@@ -23,6 +22,7 @@
 namespace nsce {
 namespace {
 
+#if !defined(NSCE_PER2_ONLY)
 constexpr int PieceValue[6] = {100, 320, 330, 500, 900, 0};
 
 constexpr int PST[6][64] = {
@@ -282,6 +282,7 @@ bool fits_sq_kernel(const std::vector<int16_t>& weights, int qa) {
     if (w < -127 || w > 127) return false;
   return true;
 }
+#endif
 
 }  // namespace
 
@@ -330,6 +331,9 @@ Nnue& Nnue::instance() {
 }
 
 bool Nnue::load_default_from_hce() {
+#if defined(NSCE_PER2_ONLY)
+  return false;
+#else
   NnueNet next{};
   const int H = NnueNet::kHidden;
   for (int pc = 0; pc < 12; ++pc) {
@@ -355,32 +359,67 @@ bool Nnue::load_default_from_hce() {
   net_ = std::move(next);
   set_enabled(enabled_);
   return true;
+#endif
 }
 
-bool Nnue::load(const std::string& path) {
+namespace {
+uint64_t next_nnue_serial() {
   static std::atomic<uint64_t> serials{0};
+  return ++serials;
+}
+
+bool read_file_exact(std::FILE* f, void* dst, std::size_t n) {
+  return n == 0 || std::fread(dst, 1, n, f) == n;
+}
+
+bool get_file_size(std::FILE* f, uint64_t& out) {
+  if (std::fseek(f, 0, SEEK_END) != 0) return false;
+  const long sz = std::ftell(f);
+  if (sz < 0) return false;
+  if (std::fseek(f, 0, SEEK_SET) != 0) return false;
+  out = static_cast<uint64_t>(sz);
+  return true;
+}
+}  // namespace
+
+bool Nnue::load(const std::string& path) {
   if (!load_impl(path)) return false;
-  net_.serial = ++serials;
+  net_.serial = next_nnue_serial();
+  return true;
+}
+
+bool Nnue::load_from_memory(const uint8_t* data, std::size_t size) {
+  if (!data || size < 8 || std::memcmp(data, "NSCEPER2", 8) != 0) return false;
+  if (!load_per2_bytes(data + 8, size - 8)) return false;
+  net_.serial = next_nnue_serial();
   return true;
 }
 
 bool Nnue::load_impl(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::FILE* in = std::fopen(path.c_str(), "rb");
   if (!in) return false;
+  struct FileCloser {
+    std::FILE* f;
+    ~FileCloser() {
+      if (f) std::fclose(f);
+    }
+  } closer{in};
+  uint64_t file_size = 0;
+  if (!get_file_size(in, file_size) || file_size < 8) return false;
   char magic[8]{};
-  in.read(magic, 8);
-  if (std::strncmp(magic, "NSCEPER2", 8) == 0) return load_per2(in, path);
+  if (!read_file_exact(in, magic, 8)) return false;
+  if (std::strncmp(magic, "NSCEPER2", 8) == 0) return load_per2(in, file_size);
+#if defined(NSCE_PER2_ONLY)
+  return false;
+#else
   if (std::strncmp(magic, "NSCEPER1", 8) == 0) {
     int32_t hidden = 0, features = 0, buckets = 0, l2 = 0, l3 = 0, qa = 0, qb = 0, scale = 0;
-    in.read(reinterpret_cast<char*>(&hidden), 4);
-    in.read(reinterpret_cast<char*>(&features), 4);
-    in.read(reinterpret_cast<char*>(&buckets), 4);
-    in.read(reinterpret_cast<char*>(&l2), 4);
-    in.read(reinterpret_cast<char*>(&l3), 4);
-    in.read(reinterpret_cast<char*>(&qa), 4);
-    in.read(reinterpret_cast<char*>(&qb), 4);
-    in.read(reinterpret_cast<char*>(&scale), 4);
-    if (!in || features != NnueNet::kFeatures || qa <= 0 || qb <= 0 || scale <= 0) return false;
+    if (!read_file_exact(in, &hidden, 4) || !read_file_exact(in, &features, 4) ||
+        !read_file_exact(in, &buckets, 4) || !read_file_exact(in, &l2, 4) ||
+        !read_file_exact(in, &l3, 4) || !read_file_exact(in, &qa, 4) ||
+        !read_file_exact(in, &qb, 4) || !read_file_exact(in, &scale, 4))
+      return false;
+    if (features != NnueNet::kFeatures || qa <= 0 || qb <= 0 || scale <= 0) return false;
     // Simple and HL take any accumulator width the AVX2 kernels can step over.
     const bool width_ok = hidden >= 16 && hidden <= NnueNet::kPer1MaxFt && hidden % 16 == 0;
     const bool simple = (width_ok && l2 == 0 && l3 == 0 &&
@@ -390,29 +429,26 @@ bool Nnue::load_impl(const std::string& path) {
                       l2 == NnueNet::kPer1L2 && l3 == NnueNet::kPer1L3);
     if (!simple && !hl && !mlp) return false;
     const int out_buckets = simple && buckets > 0 ? buckets : 1;
-    std::error_code size_error;
-    const uintmax_t file_size = std::filesystem::file_size(path, size_error);
-    if (size_error) return false;
-    const uintmax_t expected_size =
+    const uint64_t expected_size =
         simple
-            ? (8 + 8 * 4 + static_cast<uintmax_t>(features) * hidden * 2 +
-               static_cast<uintmax_t>(hidden) * 2 +
-               static_cast<uintmax_t>(out_buckets) * (2 * hidden) * 2 +
-               static_cast<uintmax_t>(out_buckets) * 4)
+            ? (8 + 8 * 4 + static_cast<uint64_t>(features) * hidden * 2 +
+               static_cast<uint64_t>(hidden) * 2 +
+               static_cast<uint64_t>(out_buckets) * (2 * hidden) * 2 +
+               static_cast<uint64_t>(out_buckets) * 4)
             : hl
-            ? (8 + 8 * 4 + static_cast<uintmax_t>(features) * hidden * 2 +
-               static_cast<uintmax_t>(hidden) * 2 +
-               static_cast<uintmax_t>(NnueNet::kPer1Hl) * (2 * hidden) * 2 +
-               static_cast<uintmax_t>(NnueNet::kPer1Hl) * 4 +
-               static_cast<uintmax_t>(NnueNet::kPer1Hl) * 2 + 4)
-            : (8 + 8 * 4 + static_cast<uintmax_t>(features) * hidden * 2 +
-               static_cast<uintmax_t>(hidden) * 2 +
-               static_cast<uintmax_t>(buckets) * l2 * hidden * 2 +
-               static_cast<uintmax_t>(buckets) * l2 * 4 +
-               static_cast<uintmax_t>(buckets) * l3 * (2 * l2) * 2 +
-               static_cast<uintmax_t>(buckets) * l3 * 4 +
-               static_cast<uintmax_t>(buckets) * (2 * l3) * 2 +
-               static_cast<uintmax_t>(buckets) * 4);
+            ? (8 + 8 * 4 + static_cast<uint64_t>(features) * hidden * 2 +
+               static_cast<uint64_t>(hidden) * 2 +
+               static_cast<uint64_t>(NnueNet::kPer1Hl) * (2 * hidden) * 2 +
+               static_cast<uint64_t>(NnueNet::kPer1Hl) * 4 +
+               static_cast<uint64_t>(NnueNet::kPer1Hl) * 2 + 4)
+            : (8 + 8 * 4 + static_cast<uint64_t>(features) * hidden * 2 +
+               static_cast<uint64_t>(hidden) * 2 +
+               static_cast<uint64_t>(buckets) * l2 * hidden * 2 +
+               static_cast<uint64_t>(buckets) * l2 * 4 +
+               static_cast<uint64_t>(buckets) * l3 * (2 * l2) * 2 +
+               static_cast<uint64_t>(buckets) * l3 * 4 +
+               static_cast<uint64_t>(buckets) * (2 * l3) * 2 +
+               static_cast<uint64_t>(buckets) * 4);
     if (file_size != expected_size) return false;
     NnueNet next{};
     next.per1 = true;
@@ -423,40 +459,35 @@ bool Nnue::load_impl(const std::string& path) {
     next.per1_qb = qb;
     next.per1_scale = scale;
     next.per1_w0.resize(static_cast<std::size_t>(features) * hidden);
-    in.read(reinterpret_cast<char*>(next.per1_w0.data()),
-            static_cast<std::streamsize>(next.per1_w0.size() * 2));
-    in.read(reinterpret_cast<char*>(next.per1_b0.data()), static_cast<std::streamsize>(hidden * 2));
-    if (simple) {
+    bool ok = read_file_exact(in, next.per1_w0.data(), next.per1_w0.size() * 2) &&
+              read_file_exact(in, next.per1_b0.data(), static_cast<std::size_t>(hidden) * 2);
+    if (ok && simple) {
       next.per1_out_buckets = out_buckets;
       next.per1_simple_w1.resize(static_cast<std::size_t>(out_buckets) * 2 * hidden);
-      in.read(reinterpret_cast<char*>(next.per1_simple_w1.data()),
-              static_cast<std::streamsize>(next.per1_simple_w1.size() * 2));
-      in.read(reinterpret_cast<char*>(next.per1_simple_b1.data()), out_buckets * 4);
-      next.per1_fast = fits_sq_kernel(next.per1_simple_w1, qa);
-    } else if (hl) {
+      ok = read_file_exact(in, next.per1_simple_w1.data(), next.per1_simple_w1.size() * 2) &&
+           read_file_exact(in, next.per1_simple_b1.data(), static_cast<std::size_t>(out_buckets) * 4);
+      if (ok) next.per1_fast = fits_sq_kernel(next.per1_simple_w1, qa);
+    } else if (ok && hl) {
       next.per1_hl_w1.resize(static_cast<std::size_t>(NnueNet::kPer1Hl) * 2 * hidden);
-      in.read(reinterpret_cast<char*>(next.per1_hl_w1.data()),
-              static_cast<std::streamsize>(next.per1_hl_w1.size() * 2));
-      in.read(reinterpret_cast<char*>(next.per1_hl_b1.data()), NnueNet::kPer1Hl * 4);
-      in.read(reinterpret_cast<char*>(next.per1_hl_w2.data()), NnueNet::kPer1Hl * 2);
-      in.read(reinterpret_cast<char*>(&next.per1_hl_b2), 4);
-      next.per1_fast = fits_sq_kernel(next.per1_hl_w1, qa);
-    } else {
-      for (int b = 0; b < NnueNet::kPer1Buckets; ++b)
-        for (int j = 0; j < NnueNet::kPer1L2; ++j)
-          in.read(reinterpret_cast<char*>(next.per1_l1w[b][j].data()), NnueNet::kPer1Hidden * 2);
-      in.read(reinterpret_cast<char*>(next.per1_l1b.data()),
-              NnueNet::kPer1Buckets * NnueNet::kPer1L2 * 4);
-      for (int b = 0; b < NnueNet::kPer1Buckets; ++b)
-        for (int j = 0; j < NnueNet::kPer1L3; ++j)
-          in.read(reinterpret_cast<char*>(next.per1_l2w[b][j].data()), NnueNet::kPer1L2Act * 2);
-      in.read(reinterpret_cast<char*>(next.per1_l2b.data()),
-              NnueNet::kPer1Buckets * NnueNet::kPer1L3 * 4);
-      for (int b = 0; b < NnueNet::kPer1Buckets; ++b)
-        in.read(reinterpret_cast<char*>(next.per1_l3w[b].data()), NnueNet::kPer1L3Act * 2);
-      in.read(reinterpret_cast<char*>(next.per1_l3b.data()), NnueNet::kPer1Buckets * 4);
+      ok = read_file_exact(in, next.per1_hl_w1.data(), next.per1_hl_w1.size() * 2) &&
+           read_file_exact(in, next.per1_hl_b1.data(), NnueNet::kPer1Hl * 4) &&
+           read_file_exact(in, next.per1_hl_w2.data(), NnueNet::kPer1Hl * 2) &&
+           read_file_exact(in, &next.per1_hl_b2, 4);
+      if (ok) next.per1_fast = fits_sq_kernel(next.per1_hl_w1, qa);
+    } else if (ok) {
+      for (int b = 0; ok && b < NnueNet::kPer1Buckets; ++b)
+        for (int j = 0; ok && j < NnueNet::kPer1L2; ++j)
+          ok = read_file_exact(in, next.per1_l1w[b][j].data(), NnueNet::kPer1Hidden * 2);
+      ok = ok && read_file_exact(in, next.per1_l1b.data(), NnueNet::kPer1Buckets * NnueNet::kPer1L2 * 4);
+      for (int b = 0; ok && b < NnueNet::kPer1Buckets; ++b)
+        for (int j = 0; ok && j < NnueNet::kPer1L3; ++j)
+          ok = read_file_exact(in, next.per1_l2w[b][j].data(), NnueNet::kPer1L2Act * 2);
+      ok = ok && read_file_exact(in, next.per1_l2b.data(), NnueNet::kPer1Buckets * NnueNet::kPer1L3 * 4);
+      for (int b = 0; ok && b < NnueNet::kPer1Buckets; ++b)
+        ok = read_file_exact(in, next.per1_l3w[b].data(), NnueNet::kPer1L3Act * 2);
+      ok = ok && read_file_exact(in, next.per1_l3b.data(), NnueNet::kPer1Buckets * 4);
     }
-    if (!in) return false;
+    if (!ok) return false;
     next.loaded = true;
     net_ = std::move(next);
     set_enabled(enabled_);
@@ -466,54 +497,52 @@ bool Nnue::load_impl(const std::string& path) {
   const bool halfkp = std::strncmp(magic, "NSCEHFKP", 8) == 0;
   if (!kat && !halfkp && std::strncmp(magic, "NSCENNUE", 8) != 0) return false;
   int32_t hidden = 0, features = 0;
-  in.read(reinterpret_cast<char*>(&features), 4);
-  in.read(reinterpret_cast<char*>(&hidden), 4);
-  if (!in) return false;
+  if (!read_file_exact(in, &features, 4) || !read_file_exact(in, &hidden, 4)) return false;
   const int expected_features =
       kat ? NnueNet::kKatFeatures : halfkp ? NnueNet::kHalfKpFeatures : NnueNet::kFeatures;
   if (features != expected_features || hidden != NnueNet::kHidden) return false;
   int32_t threat_dim = 0;
   if (kat) {
-    in.read(reinterpret_cast<char*>(&threat_dim), 4);
-    if (threat_dim != NnueNet::kThreatDim) return false;
+    if (!read_file_exact(in, &threat_dim, 4) || threat_dim != NnueNet::kThreatDim) return false;
   }
-  if (!in) return false;
   const int input_features = kat ? NnueNet::kKatFeatures : halfkp ? NnueNet::kHalfKpFeatures : 0;
   const int serialized_features = kat ? NnueNet::kKatFeatures : halfkp ? NnueNet::kHalfKpFeatures
                                                                          : NnueNet::kFeatures;
-  std::error_code size_error;
-  const uintmax_t file_size = std::filesystem::file_size(path, size_error);
-  if (size_error) return false;
-  const uintmax_t expected_size =
-      8 + 4 + 4 + (kat ? 4 : 0) + static_cast<uintmax_t>(serialized_features) * NnueNet::kHidden * 2 +
-      static_cast<uintmax_t>(NnueNet::kHidden) * 2 + static_cast<uintmax_t>(kat || halfkp ? 2 : 1) *
+  const uint64_t expected_size =
+      8 + 4 + 4 + (kat ? 4 : 0) + static_cast<uint64_t>(serialized_features) * NnueNet::kHidden * 2 +
+      static_cast<uint64_t>(NnueNet::kHidden) * 2 + static_cast<uint64_t>(kat || halfkp ? 2 : 1) *
           NnueNet::kHidden * 2 + (kat ? NnueNet::kThreatDim * 2 : 0) + 4;
   if (file_size != expected_size) return false;
   NnueNet next{};
   next.kat = kat;
   next.halfkp = halfkp || kat;
+  bool ok = true;
   if (kat || halfkp) {
     next.halfkp_w0.resize(input_features);
-    for (int f = 0; f < input_features; ++f)
-      in.read(reinterpret_cast<char*>(next.halfkp_w0[f].data()), NnueNet::kHidden * 2);
+    for (int f = 0; ok && f < input_features; ++f)
+      ok = read_file_exact(in, next.halfkp_w0[f].data(), NnueNet::kHidden * 2);
   } else {
-    for (int f = 0; f < NnueNet::kFeatures; ++f)
-      in.read(reinterpret_cast<char*>(next.w0[f].data()), NnueNet::kHidden * 2);
+    for (int f = 0; ok && f < NnueNet::kFeatures; ++f)
+      ok = read_file_exact(in, next.w0[f].data(), NnueNet::kHidden * 2);
   }
-  in.read(reinterpret_cast<char*>(next.b0.data()), NnueNet::kHidden * 2);
-  if (kat || halfkp)
-    in.read(reinterpret_cast<char*>(next.halfkp_w1.data()), 2 * NnueNet::kHidden * 2);
-  else
-    in.read(reinterpret_cast<char*>(next.w1.data()), NnueNet::kHidden * 2);
-  if (kat) in.read(reinterpret_cast<char*>(next.w_threat.data()), NnueNet::kThreatDim * 2);
-  in.read(reinterpret_cast<char*>(&next.b1), 4);
-  if (!in) return false;
+  ok = ok && read_file_exact(in, next.b0.data(), NnueNet::kHidden * 2);
+  if (ok) {
+    if (kat || halfkp)
+      ok = read_file_exact(in, next.halfkp_w1.data(), 2 * NnueNet::kHidden * 2);
+    else
+      ok = read_file_exact(in, next.w1.data(), NnueNet::kHidden * 2);
+  }
+  if (ok && kat) ok = read_file_exact(in, next.w_threat.data(), NnueNet::kThreatDim * 2);
+  ok = ok && read_file_exact(in, &next.b1, 4);
+  if (!ok) return false;
   next.loaded = true;
   net_ = std::move(next);
   set_enabled(enabled_);
   return true;
+#endif
 }
 
+#if !defined(NSCE_PER2_ONLY)
 void Nnue::add_piece_for(NnueAccumulator& acc, Color perspective, Piece pc, Square sq) const {
   if (pc == NO_PIECE) return;
   const int feature = net_.kat ? kat_feature(perspective, acc.king_bucket[perspective],
@@ -555,6 +584,7 @@ void Nnue::refresh_perspective(const Position& pos, NnueAccumulator& acc, Color 
     add_piece_for(acc, perspective, pos.piece_on(sq), sq);
   }
 }
+#endif
 
 void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
   if (pc == NO_PIECE) return;
@@ -562,6 +592,7 @@ void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
     per2_add(acc, pc, sq);
     return;
   }
+#if !defined(NSCE_PER2_ONLY)
   if (net_.per1) {
     ++acc.piece_count;
     const int ft = net_.per1_ft;
@@ -596,6 +627,7 @@ void Nnue::add_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
     acc.half[BLACK][h] = clamp_i16(acc.half[BLACK][h] + flipped[h]);
   }
 #endif
+#endif
 }
 
 void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
@@ -604,6 +636,7 @@ void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
     per2_remove(acc, pc, sq);
     return;
   }
+#if !defined(NSCE_PER2_ONLY)
   if (net_.per1) {
     if (acc.piece_count) --acc.piece_count;
     const int ft = net_.per1_ft;
@@ -635,6 +668,7 @@ void Nnue::remove_piece(NnueAccumulator& acc, Piece pc, Square sq) const {
     acc.half[BLACK][h] = clamp_i16(acc.half[BLACK][h] - flipped[h]);
   }
 #endif
+#endif
 }
 
 void Nnue::update_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from,
@@ -643,6 +677,7 @@ void Nnue::update_king_move(NnueAccumulator& acc, const Position& pos, Piece kin
     per2_king_move(acc, pos, king, from, to);
     return;
   }
+#if !defined(NSCE_PER2_ONLY)
   const Color us = color_of(king);
   const Color them = ~us;
   int mirror = 0;
@@ -656,6 +691,7 @@ void Nnue::update_king_move(NnueAccumulator& acc, const Position& pos, Piece kin
     return;
   }
   refresh_perspective(pos, acc, us);
+#endif
 }
 
 void Nnue::refresh(const Position& pos, NnueAccumulator& acc) const {
@@ -664,6 +700,7 @@ void Nnue::refresh(const Position& pos, NnueAccumulator& acc) const {
     per2_refresh(pos, acc);
     return;
   }
+#if !defined(NSCE_PER2_ONLY)
   if (net_.per1) {
     acc.piece_count = 0;
     acc.per1[WHITE] = net_.per1_b0;
@@ -700,10 +737,14 @@ void Nnue::refresh(const Position& pos, NnueAccumulator& acc) const {
     const Square sq = pop_lsb(occ);
     add_piece(acc, pos.piece_on(sq), sq);
   }
+#endif
 }
 
 int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
   if (net_.per2) return per2_evaluate(acc, stm);
+#if defined(NSCE_PER2_ONLY)
+  return 0;
+#else
   if (net_.per1 && net_.per1_simple) {
     const int qa = net_.per1_qa;
     const int qb = net_.per1_qb;
@@ -878,10 +919,14 @@ int Nnue::evaluate(const NnueAccumulator& acc, Color stm) const {
 #endif
   const int score = static_cast<int>(sum / (NnueNet::kWeightScale * NnueNet::kWeightScale));
   return (stm == WHITE) ? score : -score;
+#endif
 }
 
 int Nnue::evaluate(const Position& pos) const {
   int score = evaluate(pos.nnue_acc(), pos.side_to_move());
+#if defined(NSCE_PER2_ONLY)
+  return score;
+#else
   if (!net_.kat) return score;
   const Color stm = pos.side_to_move();
   auto& acc = const_cast<NnueAccumulator&>(pos.nnue_acc());
@@ -899,6 +944,7 @@ int Nnue::evaluate(const Position& pos) const {
     extra += acc.threats[6 + pt] * w[6 + pt];
   }
   return score + static_cast<int>(extra / NnueNet::kWeightScale);
+#endif
 }
 
 }  // namespace nsce
