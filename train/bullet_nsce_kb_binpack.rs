@@ -336,13 +336,13 @@ fn main() {
         if use_factoriser {
             fmt.push(
                 SavedFormat::id("l0f")
-                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.65, 0.65)).collect())
+                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.75, 0.75)).collect())
                     .round()
                     .quantise::<i8>(127),
             );
             fmt.push(
                 SavedFormat::id("l0w")
-                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.34, 0.34)).collect())
+                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.24, 0.24)).collect())
                     .round()
                     .quantise::<i8>(127),
             );
@@ -404,12 +404,16 @@ fn main() {
                 // Same anti-collapse init proven in bullet_nsce_hl_binpack.rs (commit 6287e9b):
                 // small FT bias lift + shrunk hidden weights + positive hidden biases keep
                 // every SCReLU unit strictly inside (0, 1), off both walls.
+                // For factorised v3 nets, initialise the shared base (l0f) with Normal and
+                // keep the per-bucket residual (l0w) Zeroed so bucket deltas stay sparse
+                // and compress tightly under gzip.
+                let l0w_init = if is_v3 && use_factoriser {
+                    InitSettings::Zeroed
+                } else {
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() }
+                };
                 Affine {
-                    weights: builder.new_weights(
-                        "l0w",
-                        (ft, 768 * in_buckets),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() },
-                    ),
+                    weights: builder.new_weights("l0w", (ft, 768 * in_buckets), l0w_init),
                     bias: builder.new_weights(
                         "l0b",
                         (ft, 1),
@@ -417,12 +421,17 @@ fn main() {
                     ),
                 }
             } else {
-                let mut a = builder.new_affine("l0", 768 * in_buckets, ft);
+                let a = builder.new_affine("l0", 768 * in_buckets, ft);
                 a.init_with_effective_input_size(32);
                 a
             };
             if use_factoriser {
-                let l0f = builder.new_weights("l0f", Shape::new(ft, 768), InitSettings::Zeroed);
+                let l0f_init = if is_v3 {
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() }
+                } else {
+                    InitSettings::Zeroed
+                };
+                let l0f = builder.new_weights("l0f", Shape::new(ft, 768), l0f_init);
                 l0.weights = l0.weights + l0f.repeat(in_buckets);
             }
             if is_v3 {
@@ -531,11 +540,11 @@ fn main() {
     if w0_bits == 8 && use_factoriser {
         trainer.optimiser.set_params_for_weight(
             "l0f",
-            AdamWParams { max_weight: 0.65, min_weight: -0.65, ..Default::default() },
+            AdamWParams { max_weight: 0.75, min_weight: -0.75, ..Default::default() },
         );
         trainer.optimiser.set_params_for_weight(
             "l0w",
-            AdamWParams { decay: l0w_decay, max_weight: 0.34, min_weight: -0.34, ..Default::default() },
+            AdamWParams { decay: l0w_decay, max_weight: 0.24, min_weight: -0.24, ..Default::default() },
         );
     } else {
         let stricter_clipping = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
