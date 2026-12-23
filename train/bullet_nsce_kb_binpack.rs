@@ -279,8 +279,9 @@ fn main() {
     let qa: i16 = if w0_bits == 8 { 127 } else { 255 };
     let use_factoriser = in_buckets > 1;
     let initial_lr = env_f32("NSCE_LR", if layered { 0.0005 } else { 0.001 });
-    let final_lr = initial_lr * 0.3f32.powi(5);
+    let final_lr = env_f32("NSCE_LR_FINAL", initial_lr * 0.3f32.powi(5));
     let warmup_batches = env_usize("NSCE_WARMUP_BATCHES", if smoke { 0 } else { 1_000 });
+    let sparsity_loss = env_f32("NSCE_SPARSITY_LOSS", 0.0);
     let l0_bias_init = env_f32("NSCE_L0_BIAS_INIT", 0.15);
     let l1_bias_init = env_f32("NSCE_L1_BIAS_INIT", 0.40);
     let l2_bias_init = env_f32("NSCE_L2_BIAS_INIT", 0.35);
@@ -295,7 +296,7 @@ fn main() {
     let wdl_end = env_f32("NSCE_WDL_END", wdl_proportion);
     let eval_scale = env_f32("NSCE_EVAL_SCALE", 400.0);
     let l0w_decay = env_f32("NSCE_L0W_DECAY", 0.01);
-    println!("wdl_proportion={wdl_proportion}->{wdl_end} eval_scale={eval_scale} l0w_decay={l0w_decay}");
+    println!("wdl_proportion={wdl_proportion}->{wdl_end} eval_scale={eval_scale} l0w_decay={l0w_decay} sparsity_loss={sparsity_loss}");
     println!("binpacks={binpacks}");
     println!(
         "graph={arch_name} ft={ft} layout={layout_name} in_buckets={in_buckets} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} qa={qa} lr={initial_lr} batch={batch_size}"
@@ -398,8 +399,7 @@ fn main() {
         .inputs(ChessBucketsMirrored::new(bucket_layout))
         .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         .save_format(&save_format)
-        .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+        .build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
             let mut l0 = if layered {
                 // Same anti-collapse init proven in bullet_nsce_hl_binpack.rs (commit 6287e9b):
                 // small FT bias lift + shrunk hidden weights + positive hidden biases keep
@@ -464,12 +464,19 @@ fn main() {
                 let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
                 let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
                 let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
-                let l1_out = l1.forward(stm.concat(ntm)).select(output_buckets);
+                let l0_out = stm.concat(ntm);
+                let l1_out = l1.forward(l0_out).select(output_buckets);
                 let core = l1_out.slice_rows(0, 15);
                 let skip = l1_out.slice_rows(15, 16);
                 let h1 = core.screlu().concat(core.crelu());
                 let h2 = l2.forward(h1).select(output_buckets).screlu();
-                l3.forward(h2).select(output_buckets) + skip + psqt_out
+                let out = l3.forward(h2).select(output_buckets) + skip + psqt_out;
+                let mut loss = out.sigmoid().squared_error(targets);
+                if sparsity_loss > 0.0 {
+                    let l0_norm = l0_out.reduce_sum_rows() / (ft as f32);
+                    loss = loss + sparsity_loss * l0_norm;
+                }
+                (out, loss)
             } else if layered {
                 let l1 = Affine {
                     weights: builder.new_weights(
@@ -500,14 +507,23 @@ fn main() {
                 let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
                 let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
                 let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
-                let h1 = l1.forward(stm.concat(ntm)).select(output_buckets).screlu();
+                let l0_out = stm.concat(ntm);
+                let h1 = l1.forward(l0_out).select(output_buckets).screlu();
                 let h2 = l2.forward(h1).select(output_buckets).screlu();
-                l3.forward(h2).select(output_buckets)
+                let out = l3.forward(h2).select(output_buckets);
+                let mut loss = out.sigmoid().squared_error(targets);
+                if sparsity_loss > 0.0 {
+                    let l0_norm = l0_out.reduce_sum_rows() / (ft as f32);
+                    loss = loss + sparsity_loss * l0_norm;
+                }
+                (out, loss)
             } else {
                 let l1 = builder.new_affine("l1", 2 * ft, OUTPUT_BUCKETS);
                 let stm = l0.forward(stm_inputs).screlu();
                 let ntm = l0.forward(ntm_inputs).screlu();
-                l1.forward(stm.concat(ntm)).select(output_buckets)
+                let out = l1.forward(stm.concat(ntm)).select(output_buckets);
+                let loss = out.sigmoid().squared_error(targets);
+                (out, loss)
             }
         });
 
@@ -526,6 +542,25 @@ fn main() {
         trainer.optimiser.set_params_for_weight("l0w", stricter_clipping);
         if use_factoriser {
             trainer.optimiser.set_params_for_weight("l0f", stricter_clipping);
+        }
+    }
+    if is_v3 {
+        // PSQT is quantised to i16 at scale 128 (±256 eval units); widen from
+        // default ±1.98 (±792 cp) so queens (~2.4) never clip.
+        if use_factoriser {
+            trainer.optimiser.set_params_for_weight(
+                "psqtf",
+                AdamWParams { max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+            );
+            trainer.optimiser.set_params_for_weight(
+                "psqt",
+                AdamWParams { decay: l0w_decay, max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+            );
+        } else {
+            trainer.optimiser.set_params_for_weight(
+                "psqt",
+                AdamWParams { max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+            );
         }
     }
 
@@ -557,7 +592,7 @@ fn main() {
         format!(" init={init_ckpt}")
     };
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr}->{final_lr:.6} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} sp={sparsity_loss:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
