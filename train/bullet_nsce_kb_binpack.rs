@@ -40,7 +40,9 @@ use std::path::{Path, PathBuf};
 
 const OUTPUT_BUCKETS: usize = 8;
 const L2: usize = 16;
+const L2_V3_IN: usize = 30;
 const L3: usize = 32;
+const PSQT_SCALE: i16 = 128;
 
 /// Rank-major, files a–d (files e–h are mirrored onto them).
 #[rustfmt::skip]
@@ -230,7 +232,13 @@ fn latest_checkpoint(dir: &Path) -> Option<(usize, PathBuf)> {
 }
 
 fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32]) -> Vec<u8> {
-    let magic: &[u8] = if w0_bits == 8 { b"NSCEQB02" } else { b"NSCEQB01" };
+    let magic: &[u8] = if arch == 2 {
+        b"NSCEQB03"
+    } else if w0_bits == 8 {
+        b"NSCEQB02"
+    } else {
+        b"NSCEQB01"
+    };
     let mut h = magic.to_vec();
     for v in [arch, ft as i32, in_buckets as i32, OUTPUT_BUCKETS as i32] {
         h.extend_from_slice(&v.to_le_bytes());
@@ -244,14 +252,17 @@ fn main() {
     let binpack_paths: Vec<&str> = binpacks.split(',').collect();
     let smoke = std::env::var("NSCE_SMOKE").is_ok();
     let arch_name = std::env::var("NSCE_ARCH").unwrap_or_else(|_| "layered".to_string());
-    let layered = match arch_name.as_str() {
-        "layered" => true,
-        "simple" => false,
+    let arch_id: i32 = match arch_name.as_str() {
+        "simple" => 0,
+        "layered" => 1,
+        "layered_v3" => 2,
         other => {
-            eprintln!("NSCE_ARCH={other}: use layered or simple");
+            eprintln!("NSCE_ARCH={other}: use layered, layered_v3 or simple");
             std::process::exit(1);
         }
     };
+    let layered = arch_id == 1 || arch_id == 2;
+    let is_v3 = arch_id == 2;
     let ft = env_usize("NSCE_FT", 1536);
     if ft == 0 || ft % 64 != 0 || ft > 2048 {
         eprintln!("NSCE_FT={ft}: the engine needs a multiple of 64 up to 2048");
@@ -281,13 +292,17 @@ fn main() {
     let loader_threads = env_usize("NSCE_THREADS", if smoke { 2 } else { 4 });
     let batch_queue_size = env_usize("NSCE_QUEUE", if smoke { 2 } else { 32 });
     let wdl_proportion = env_f32("NSCE_WDL", 0.0);
-    println!("wdl_proportion={wdl_proportion}");
+    let wdl_end = env_f32("NSCE_WDL_END", wdl_proportion);
+    let eval_scale = env_f32("NSCE_EVAL_SCALE", 400.0);
+    let l0w_decay = env_f32("NSCE_L0W_DECAY", 0.01);
+    println!("wdl_proportion={wdl_proportion}->{wdl_end} eval_scale={eval_scale} l0w_decay={l0w_decay}");
     println!("binpacks={binpacks}");
     println!(
         "graph={arch_name} ft={ft} layout={layout_name} in_buckets={in_buckets} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} qa={qa} lr={initial_lr} batch={batch_size}"
     );
 
-    // l0w is saved with the factoriser folded into every bucket (when in_buckets > 1).
+    // l0w is saved with the factoriser folded into every bucket for v1/v2,
+    // and as (l0f base, l0w delta) for v3 so king-bucket deltas compress cleanly.
     let merged_l0w = if w0_bits == 8 {
         if use_factoriser {
             SavedFormat::id("l0w")
@@ -314,8 +329,47 @@ fn main() {
     } else {
         SavedFormat::id("l0w").round().quantise::<i16>(255)
     };
-    let head = SavedFormat::custom(header(w0_bits, i32::from(layered), ft, in_buckets, &bucket_layout));
-    let save_format = if layered {
+    let head = SavedFormat::custom(header(w0_bits, arch_id, ft, in_buckets, &bucket_layout));
+    let save_format = if is_v3 {
+        let mut fmt = vec![head];
+        if use_factoriser {
+            fmt.push(
+                SavedFormat::id("l0f")
+                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.65, 0.65)).collect())
+                    .round()
+                    .quantise::<i8>(127),
+            );
+            fmt.push(
+                SavedFormat::id("l0w")
+                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.34, 0.34)).collect())
+                    .round()
+                    .quantise::<i8>(127),
+            );
+        } else {
+            fmt.push(
+                SavedFormat::id("l0w")
+                    .transform(|_, w| w.into_iter().map(|a| a.clamp(-1.0, 1.0)).collect())
+                    .round()
+                    .quantise::<i8>(127),
+            );
+        }
+        fmt.push(SavedFormat::id("l0b").round().quantise::<i16>(qa));
+        if use_factoriser {
+            fmt.push(SavedFormat::id("psqtf").round().quantise::<i16>(PSQT_SCALE));
+            fmt.push(SavedFormat::id("psqt").round().quantise::<i16>(PSQT_SCALE));
+        } else {
+            fmt.push(SavedFormat::id("psqt").round().quantise::<i16>(PSQT_SCALE));
+        }
+        fmt.extend([
+            SavedFormat::id("l1w").transpose().round().quantise::<i8>(64),
+            SavedFormat::id("l1b"),
+            SavedFormat::id("l2w").transpose(),
+            SavedFormat::id("l2b"),
+            SavedFormat::id("l3w").transpose(),
+            SavedFormat::id("l3b"),
+        ]);
+        fmt
+    } else if layered {
         vec![
             head,
             merged_l0w,
@@ -371,7 +425,52 @@ fn main() {
                 let l0f = builder.new_weights("l0f", Shape::new(ft, 768), InitSettings::Zeroed);
                 l0.weights = l0.weights + l0f.repeat(in_buckets);
             }
-            if layered {
+            if is_v3 {
+                let mut psqt = builder.new_weights(
+                    "psqt",
+                    Shape::new(OUTPUT_BUCKETS, 768 * in_buckets),
+                    InitSettings::Zeroed,
+                );
+                if use_factoriser {
+                    let psqtf = builder.new_weights("psqtf", Shape::new(OUTPUT_BUCKETS, 768), InitSettings::Zeroed);
+                    psqt = psqt + psqtf.repeat(in_buckets);
+                }
+                let psqt_out = (psqt.matmul(stm_inputs) - psqt.matmul(ntm_inputs)).select(output_buckets);
+                let l1 = Affine {
+                    weights: builder.new_weights(
+                        "l1w",
+                        (OUTPUT_BUCKETS * L2, ft),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                    ),
+                    bias: builder.new_weights(
+                        "l1b",
+                        (OUTPUT_BUCKETS * L2, 1),
+                        InitSettings::Normal { mean: l1_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l2 = Affine {
+                    weights: builder.new_weights(
+                        "l2w",
+                        (OUTPUT_BUCKETS * L3, L2_V3_IN),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2_V3_IN as f32).sqrt() / l2_std_div },
+                    ),
+                    bias: builder.new_weights(
+                        "l2b",
+                        (OUTPUT_BUCKETS * L3, 1),
+                        InitSettings::Normal { mean: l2_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
+                let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
+                let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
+                let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
+                let l1_out = l1.forward(stm.concat(ntm)).select(output_buckets);
+                let core = l1_out.slice_rows(0, 15);
+                let skip = l1_out.slice_rows(15, 16);
+                let h1 = core.screlu().concat(core.crelu());
+                let h2 = l2.forward(h1).select(output_buckets).screlu();
+                l3.forward(h2).select(output_buckets) + skip + psqt_out
+            } else if layered {
                 let l1 = Affine {
                     weights: builder.new_weights(
                         "l1w",
@@ -420,7 +519,7 @@ fn main() {
         );
         trainer.optimiser.set_params_for_weight(
             "l0w",
-            AdamWParams { max_weight: 0.34, min_weight: -0.34, ..Default::default() },
+            AdamWParams { decay: l0w_decay, max_weight: 0.34, min_weight: -0.34, ..Default::default() },
         );
     } else {
         let stricter_clipping = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
@@ -458,7 +557,7 @@ fn main() {
         format!(" init={init_ckpt}")
     };
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
@@ -488,14 +587,14 @@ fn main() {
 
     let schedule = TrainingSchedule {
         net_id: "nsce".to_string(),
-        eval_scale: 400.0,
+        eval_scale,
         steps: TrainingSteps {
             batch_size,
             batches_per_superbatch,
             start_superbatch,
             end_superbatch: superbatches,
         },
-        wdl_scheduler: wdl::ConstantWDL { value: wdl_proportion },
+        wdl_scheduler: wdl::LinearWDL { start: wdl_proportion, end: wdl_end },
         lr_scheduler: lr::Warmup {
             inner: lr::CosineDecayLR {
                 initial_lr,

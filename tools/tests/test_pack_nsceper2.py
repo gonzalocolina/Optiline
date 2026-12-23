@@ -83,7 +83,7 @@ class ShapeTest(unittest.TestCase):
         for bad in (
             pack.Shape(1, 96, pack.LAYOUTS["kb10"]),
             pack.Shape(1, 4096, pack.LAYOUTS["kb10"]),
-            pack.Shape(2, 64, pack.LAYOUTS["kb10"]),
+            pack.Shape(3, 64, pack.LAYOUTS["kb10"]),
             pack.Shape(1, 64, (0, 2) + (0,) * 30),
             pack.Shape(1, 64, pack.LAYOUTS["kb10"], out_buckets=4),
         ):
@@ -104,7 +104,7 @@ class PackTest(unittest.TestCase):
             self.assertEqual(pack.read_shape(data), shape)
             self.assertEqual(len(data), shape.file_size())
             fields = struct.unpack_from("<11i", data, 8)
-            l2, l3, shift = (16, 32, shape.pair_shift) if shape.arch == 1 else (0, 0, 0)
+            l2, l3, shift = (16, 32, shape.pair_shift) if shape.arch in (1, 2) else (0, 0, 0)
             self.assertEqual(
                 fields,
                 (shape.version, shape.arch, shape.ft, shape.in_buckets, shape.out_buckets, l2, l3, shape.qa, 64, 400, shift),

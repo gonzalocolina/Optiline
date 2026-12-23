@@ -437,7 +437,55 @@ void generate_piece_quiets(const Position& pos, MoveList& list) {
   }
 }
 
+template <Color Us, bool CheckKing>
+void generate_piece_captures(const Position& pos, MoveList& list) {
+  const Bitboard targets = pos.pieces(~Us);
+  const Bitboard occ = pos.occupied();
+
+  Bitboard knights = pos.pieces(Us, KNIGHT);
+  while (knights) {
+    const Square from = pop_lsb(knights);
+    Bitboard att = knight_attacks_bb(from) & targets;
+    while (att) list.add(Move::make(from, pop_lsb(att), NO_PIECE_TYPE, MF_CAPTURE));
+  }
+
+  auto emit_slider = [&](Bitboard pieces, auto attacks_fn) {
+    while (pieces) {
+      const Square from = pop_lsb(pieces);
+      Bitboard att = attacks_fn(from, occ) & targets;
+      while (att) list.add(Move::make(from, pop_lsb(att), NO_PIECE_TYPE, MF_CAPTURE));
+    }
+  };
+
+  emit_slider(pos.pieces(Us, BISHOP), bishop_attacks_bb);
+  emit_slider(pos.pieces(Us, ROOK), rook_attacks_bb);
+  emit_slider(pos.pieces(Us, QUEEN), queen_attacks_bb);
+
+  const Square ksq = pos.king_square(Us);
+  Bitboard katt = king_attacks_bb(ksq) & targets;
+  while (katt) {
+    const Move m = Move::make(ksq, pop_lsb(katt), NO_PIECE_TYPE, MF_CAPTURE);
+    if constexpr (CheckKing) {
+      if (!legal_king_move(pos, m)) continue;
+    }
+    list.add(m);
+  }
+}
+
 void generate_legal_noisy(const Position& pos, MoveList& list) {
+  if (pos.checkers() == 0 && pos.blockers_for_king() == 0 && pos.ep_square() == SQ_NONE) {
+    list.size = 0;
+    if (pos.side_to_move() == WHITE) {
+      generate_pawn_moves<WHITE>(pos, list, true);
+      generate_piece_captures<WHITE, true>(pos, list);
+      generate_quiet_promotions<WHITE>(pos, list);
+    } else {
+      generate_pawn_moves<BLACK>(pos, list, true);
+      generate_piece_captures<BLACK, true>(pos, list);
+      generate_quiet_promotions<BLACK>(pos, list);
+    }
+    return;
+  }
   MoveList pseudo;
   generate_noisy(pos, pseudo);
   filter_legal(pos, pseudo, list);

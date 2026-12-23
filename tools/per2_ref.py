@@ -31,7 +31,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-from pack_nsceper2 import FEATURES, L2, L3, read_shape  # noqa: E402
+from pack_nsceper2 import FEATURES, L2, L2_V3_IN, L3, PSQT_SCALE, read_shape  # noqa: E402
 
 PIECES = "PNBRQKpnbrqk"
 FOLD = (0, 1, 2, 3, 3, 2, 1, 0)
@@ -96,31 +96,47 @@ class Per2Net:
             off += n
         ft, ob = s.ft, s.out_buckets
         w0_dtype = "i1" if s.w0_bits == 8 else "<i2"
-        self.w0 = np.frombuffer(blocks["w0"], w0_dtype).reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
+        if s.arch == 2 and s.in_buckets > 1:
+            base = np.frombuffer(blocks["w0_base"], "i1").reshape(FEATURES, ft).astype(np.int64)
+            delta = np.frombuffer(blocks["w0_delta"], "i1").reshape(s.in_buckets, FEATURES, ft).astype(np.int64)
+            self.w0 = np.clip(base[None, :, :] + delta, -127, 127).reshape(s.in_buckets * FEATURES, ft)
+        else:
+            self.w0 = np.frombuffer(blocks["w0"], w0_dtype).reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
         self.b0 = np.frombuffer(blocks["b0"], "<i2").astype(np.int64)
+        self.psqt = None
+        if s.arch == 2:
+            if s.in_buckets > 1:
+                pb = np.frombuffer(blocks["psqt_base"], "<i2").reshape(FEATURES, ob).astype(np.int64)
+                pd = np.frombuffer(blocks["psqt_delta"], "<i2").reshape(s.in_buckets, FEATURES, ob).astype(np.int64)
+                self.psqt = np.clip(pb[None, :, :] + pd, -32768, 32767).reshape(s.in_buckets * FEATURES, ob)
+            else:
+                self.psqt = np.frombuffer(blocks["psqt"], "<i2").reshape(FEATURES, ob).astype(np.int64)
         if s.arch == 0:
             self.w1 = np.frombuffer(blocks["w1"], "<i2").reshape(ob, 2 * ft).astype(np.int64)
             self.b1 = np.frombuffer(blocks["b1"], "<i4").astype(np.int64)
         else:
+            l2_in = L2_V3_IN if s.arch == 2 else L2
             self.l1w = np.frombuffer(blocks["l1w"], "i1").reshape(ob, L2, ft).astype(np.int64)
             self.l1b = np.frombuffer(blocks["l1b"], "<f4").reshape(ob, L2)
             # [bucket][output][input] -> [bucket][input][output], the engine's loop order
-            self.l2w_t = np.ascontiguousarray(np.frombuffer(blocks["l2w"], "<f4").reshape(ob, L3, L2).transpose(0, 2, 1))
+            self.l2w_t = np.ascontiguousarray(
+                np.frombuffer(blocks["l2w"], "<f4").reshape(ob, L3, l2_in).transpose(0, 2, 1)
+            )
             self.l2b = np.frombuffer(blocks["l2b"], "<f4").reshape(ob, L3)
             self.l3w = np.frombuffer(blocks["l3w"], "<f4").reshape(ob, L3)
             self.l3b = np.frombuffer(blocks["l3b"], "<f4")
             self.dequant = f32((1 << self.shift) / (self.qa * self.qa * self.qb))
 
-    def _accs(self, fen: str) -> tuple[np.ndarray, np.ndarray, int]:
+    def _accs(self, fen: str) -> tuple[np.ndarray, np.ndarray, int, list[int], list[int]]:
         s_feats, n_feats, n = bullet_features(fen, self.shape.layout)
         wrap = lambda a: ((a + 32768) % 65536) - 32768  # noqa: E731  int16 wrap, as the engine
-        return wrap(self.b0 + self.w0[s_feats].sum(0)), wrap(self.b0 + self.w0[n_feats].sum(0)), n
+        return wrap(self.b0 + self.w0[s_feats].sum(0)), wrap(self.b0 + self.w0[n_feats].sum(0)), n, s_feats, n_feats
 
     def _bucket(self, pieces: int) -> int:
         return (min(max(pieces, 2), 32) - 2) // 4 if self.shape.out_buckets > 1 else 0
 
     def eval_int(self, fen: str) -> int:
-        us, them, n = self._accs(fen)
+        us, them, n, s_feats, n_feats = self._accs(fen)
         b = self._bucket(n)
         qa, qb, ft = self.qa, self.qb, self.shape.ft
         if self.shape.arch == 0:
@@ -136,20 +152,32 @@ class Per2Net:
             ]
         )
         l1 = (self.l1w[b] * act).sum(1)  # exact int64
-        h1 = np.clip(l1.astype(f32) * self.dequant + self.l1b[b], f32(0), f32(1))
-        h1 = h1 * h1
+        if self.shape.arch == 2:
+            raw_l1 = l1.astype(f32) * self.dequant + self.l1b[b]
+            core = np.clip(raw_l1[:15], f32(0), f32(1))
+            h1 = np.concatenate([core * core, core])
+            skip = f32(raw_l1[15])
+            l2_in = L2_V3_IN
+        else:
+            h1 = np.clip(l1.astype(f32) * self.dequant + self.l1b[b], f32(0), f32(1))
+            h1 = h1 * h1
+            skip = f32(0.0)
+            l2_in = L2
         h2 = self.l2b[b].copy()
-        for j in range(L2):
+        for j in range(l2_in):
             h2 = h2 + self.l2w_t[b][j] * h1[j]
         h2 = np.clip(h2, f32(0), f32(1))
         h2 = h2 * h2
-        out = f32(self.l3b[b])
+        out = f32(f32(self.l3b[b]) + skip)
         for k in range(L3):
             out = f32(out + f32(self.l3w[b][k] * h2[k]))
+        if self.psqt is not None:
+            p_diff = int(self.psqt[s_feats, b].sum() - self.psqt[n_feats, b].sum())
+            out = f32(out + f32(f32(p_diff) * f32(1.0 / PSQT_SCALE)))
         return int(f32(out * f32(self.scale)))
 
     def eval_float(self, fen: str) -> float:
-        us, them, n = self._accs(fen)
+        us, them, n, s_feats, n_feats = self._accs(fen)
         b = self._bucket(n)
         qa, qb, ft = self.qa, self.qb, self.shape.ft
         if self.shape.arch == 0:
@@ -159,10 +187,21 @@ class Per2Net:
         act = np.concatenate(
             [np.clip(a[:half] / qa, 0.0, 1.0) * np.clip(a[half:] / qa, 0.0, 1.0) for a in (us, them)]
         )
-        h1 = np.clip((self.l1w[b] / qb) @ act + self.l1b[b].astype(np.float64), 0.0, 1.0) ** 2
+        raw_l1 = (self.l1w[b] / qb) @ act + self.l1b[b].astype(np.float64)
+        if self.shape.arch == 2:
+            core = np.clip(raw_l1[:15], 0.0, 1.0)
+            h1 = np.concatenate([core * core, core])
+            skip = float(raw_l1[15])
+        else:
+            h1 = np.clip(raw_l1, 0.0, 1.0) ** 2
+            skip = 0.0
         l2w = self.l2w_t[b].T.astype(np.float64)
         h2 = np.clip(l2w @ h1 + self.l2b[b], 0.0, 1.0) ** 2
-        return float((self.l3w[b].astype(np.float64) @ h2 + self.l3b[b]) * self.scale)
+        out = float(self.l3w[b].astype(np.float64) @ h2 + self.l3b[b]) + skip
+        if self.psqt is not None:
+            p_diff = float(self.psqt[s_feats, b].sum() - self.psqt[n_feats, b].sum()) / PSQT_SCALE
+            out += p_diff
+        return float(out * self.scale)
 
 
 def load_fens(path: Path, limit: int) -> list[str]:
@@ -245,7 +284,7 @@ def main() -> int:
     summary = {
         "net": str(args.net),
         "engine": str(args.engine),
-        "arch": "layered" if net.shape.arch == 1 else "simple",
+        "arch": {0: "simple", 1: "layered", 2: "layered_v3"}[net.shape.arch],
         "ft": net.shape.ft,
         "in_buckets": net.shape.in_buckets,
         "n": n_ok,

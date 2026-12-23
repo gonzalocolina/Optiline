@@ -112,18 +112,65 @@ bool static_exchange_eval_ge(const Position& pos, Move move, int threshold) {
   if (captured != NO_PIECE) immediate_gain += SeeValue[type_of(captured)];
   if (move.is_promotion()) immediate_gain += SeeValue[move.promotion()] - SeeValue[PAWN];
 
-  Bitboard occupied = pos.occupied() & ~square_bb(from);
-  occupied |= square_bb(target);
-  if (captured != NO_PIECE) occupied &= ~square_bb(captured_square);
-  const Bitboard opponent_attackers = pos.attackers_to(target, occupied) & pos.pieces(~us);
-  if (!opponent_attackers) return immediate_gain >= threshold;
-  // If the opponent's best first recapture only removes the moving piece,
-  // this is a conservative lower bound on the complete exchange. It avoids
-  // the full swap list for the common clearly-safe threshold query.
+  // The opponent can always decline to recapture, so SEE <= immediate_gain.
+  if (immediate_gain < threshold) return false;
+  // Even if the opponent wins the arriving piece for free, we still clear threshold.
   const PieceType arriving = move.is_promotion() ? move.promotion() : type_of(moving);
-  if (immediate_gain - SeeValue[arriving] >= threshold) return true;
+  int swap = immediate_gain - threshold;
+  swap = SeeValue[arriving] - swap;
+  if (swap <= 0) return true;
 
-  return static_exchange_eval(pos, move) >= threshold;
+  // Back-rank recaptures can promote pawns mid-exchange; defer to exact swap list.
+  const int r = rank_of(target);
+  if (r == 0 || r == 7) return static_exchange_eval(pos, move) >= threshold;
+
+  Bitboard occupied = (pos.occupied() & ~square_bb(from)) | square_bb(target);
+  if (captured != NO_PIECE) occupied &= ~square_bb(captured_square);
+
+  const Bitboard diag = pos.pieces(BISHOP) | pos.pieces(QUEEN);
+  const Bitboard orth = pos.pieces(ROOK) | pos.pieces(QUEEN);
+  Bitboard attackers = pos.attackers_to(target, occupied) & occupied;
+
+  Color side = ~us;
+  int res = 1;  // 1 means `us` currently meets threshold
+  while (true) {
+    attackers &= occupied;
+    const Bitboard stm_attackers = attackers & pos.pieces(side);
+    if (!stm_attackers) break;
+
+    res ^= 1;
+    Bitboard bb = 0;
+    if ((bb = stm_attackers & pos.pieces(side, PAWN))) {
+      swap = SeeValue[PAWN] - swap;
+      if (swap < res) break;
+      occupied ^= square_bb(lsb(bb));
+      attackers |= bishop_attacks_bb(target, occupied) & diag;
+    } else if ((bb = stm_attackers & pos.pieces(side, KNIGHT))) {
+      swap = SeeValue[KNIGHT] - swap;
+      if (swap < res) break;
+      occupied ^= square_bb(lsb(bb));
+    } else if ((bb = stm_attackers & pos.pieces(side, BISHOP))) {
+      swap = SeeValue[BISHOP] - swap;
+      if (swap < res) break;
+      occupied ^= square_bb(lsb(bb));
+      attackers |= bishop_attacks_bb(target, occupied) & diag;
+    } else if ((bb = stm_attackers & pos.pieces(side, ROOK))) {
+      swap = SeeValue[ROOK] - swap;
+      if (swap < res) break;
+      occupied ^= square_bb(lsb(bb));
+      attackers |= rook_attacks_bb(target, occupied) & orth;
+    } else if ((bb = stm_attackers & pos.pieces(side, QUEEN))) {
+      swap = SeeValue[QUEEN] - swap;
+      if (swap < res) break;
+      occupied ^= square_bb(lsb(bb));
+      attackers |= (bishop_attacks_bb(target, occupied) & diag) | (rook_attacks_bb(target, occupied) & orth);
+    } else {
+      // King captures only if the opponent has no remaining attacker.
+      return (attackers & pos.pieces(~side)) ? (res ^ 1) != 0 : res != 0;
+    }
+    side = ~side;
+  }
+  return res != 0;
 }
 
 }  // namespace nsce

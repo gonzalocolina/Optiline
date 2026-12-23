@@ -739,19 +739,24 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   if (!in.read(h, sizeof(h)) || !in.read(layout.data(), 32)) return false;
   const int version = h[0], arch = h[1], ft = h[2], in_buckets = h[3], out_buckets = h[4];
   const int l2 = h[5], l3 = h[6], qa = h[7], qb = h[8], scale = h[9], shift = h[10];
-  if ((version != 1 && version != 2) || (arch != 0 && arch != 1)) return false;
+  if ((version != 1 && version != 2 && version != 3) || (arch != 0 && arch != 1 && arch != 2)) return false;
+  if (version == 3 && arch != 2) return false;
+  if (version != 3 && arch == 2) return false;
   if (ft < 64 || ft > NnueNet::kPer2MaxFt || ft % 64 != 0) return false;
   if (in_buckets < 1 || in_buckets > NnueNet::kPer2MaxInBuckets) return false;
   if (out_buckets != 1 && out_buckets != NnueNet::kPer1Buckets) return false;
+  if (version == 3 && out_buckets != NnueNet::kPer1Buckets) return false;
   if (qa <= 0 || qb <= 0 || scale <= 0) return false;
   int max_bucket = 0;
   for (const uint8_t b : layout) max_bucket = std::max<int>(max_bucket, b);
   if (max_bucket + 1 != in_buckets) return false;
-  const bool i8_w0 = version == 2;
-  const bool layered = arch == 1;
+  const bool is_v3 = version == 3;
+  const bool i8_w0 = version == 2 || is_v3;
+  const bool layered = arch == 1 || arch == 2;
+  const int l2_in = is_v3 ? NnueNet::kPer2L2V3In : kL2;
   if (layered) {
     // v1: qa=255, shift=9 -> ((a << 6) * b + 2^14) >> 15 <= 127.
-    // v2: qa=127, shift=7 -> ((a << 8) * b + 2^14) >> 15 <= 126.
+    // v2/v3: qa=127, shift=7 -> ((a << 8) * b + 2^14) >> 15 <= 126.
     if (l2 != kL2 || l3 != kL3) return false;
     if (i8_w0 ? (qa != 127 || shift != 7) : (qa != 255 || shift != 9)) return false;
   } else if (l2 != 0 || l3 != 0 || shift != 0 || qa > (i8_w0 ? 127 : 32767)) {
@@ -760,16 +765,22 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
 
   const uint64_t ftu = static_cast<uint64_t>(ft);
   const uint64_t obu = static_cast<uint64_t>(out_buckets);
-  const uint64_t w0_bytes = static_cast<uint64_t>(in_buckets) * NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2);
-  uint64_t expected_body = sizeof(h) + 32 + w0_bytes + ftu * 2;
-  expected_body += layered ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * kL2 * 4 + obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
-                           : obu * 2 * ftu * 2 + obu * 4;
+  const uint64_t w0_blocks = (is_v3 && in_buckets > 1) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets);
+  const uint64_t w0_bytes = w0_blocks * NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2);
+  const uint64_t psqt_bytes = is_v3 ? w0_blocks * NnueNet::kFeatures * NnueNet::kPer1Buckets * 2 : 0;
+  uint64_t expected_body = sizeof(h) + 32 + w0_bytes + ftu * 2 + psqt_bytes;
+  expected_body += layered
+                       ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * static_cast<uint64_t>(l2_in) * 4 +
+                             obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
+                       : obu * 2 * ftu * 2 + obu * 4;
   if (body_len != expected_body) return false;
 
   NnueNet next{};
   next.per1 = true;
   next.per2 = true;
   next.per2_layered = layered;
+  next.per2_v3 = is_v3;
+  next.per2_has_psqt = is_v3;
   next.per2_i8 = i8_w0;
   next.per1_ft = ft;
   next.per1_qa = qa;
@@ -781,12 +792,44 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   next.per2_layout = layout;
   next.per2_bucket = per2_expand_layout(layout);
   const std::size_t w0_count = static_cast<std::size_t>(in_buckets) * NnueNet::kFeatures * ft;
-  if (i8_w0) {
+  if (is_v3 && in_buckets > 1) {
+    const std::size_t base_count = static_cast<std::size_t>(NnueNet::kFeatures) * ft;
+    std::vector<int8_t> w0_base;
+    std::vector<int8_t> w0_delta;
+    if (!in.read_vec(w0_base, base_count) || !in.read_vec(w0_delta, w0_count)) return false;
+    next.per2_w0_i8.resize(w0_count);
+    for (int b = 0; b < in_buckets; ++b) {
+      const std::size_t boff = static_cast<std::size_t>(b) * base_count;
+      for (std::size_t i = 0; i < base_count; ++i) {
+        const int v = static_cast<int>(w0_base[i]) + static_cast<int>(w0_delta[boff + i]);
+        next.per2_w0_i8[boff + i] = static_cast<int8_t>(std::clamp(v, -127, 127));
+      }
+    }
+  } else if (i8_w0) {
     if (!in.read_vec(next.per2_w0_i8, w0_count)) return false;
   } else {
     if (!in.read_vec(next.per2_w0, w0_count)) return false;
   }
   if (!in.read(next.per1_b0.data(), static_cast<std::size_t>(ft) * 2)) return false;
+  if (is_v3) {
+    const std::size_t psqt_base_count = static_cast<std::size_t>(NnueNet::kFeatures) * NnueNet::kPer1Buckets;
+    const std::size_t psqt_count = static_cast<std::size_t>(in_buckets) * psqt_base_count;
+    if (in_buckets > 1) {
+      std::vector<int16_t> psqt_base;
+      std::vector<int16_t> psqt_delta;
+      if (!in.read_vec(psqt_base, psqt_base_count) || !in.read_vec(psqt_delta, psqt_count)) return false;
+      next.per2_psqt.resize(psqt_count);
+      for (int b = 0; b < in_buckets; ++b) {
+        const std::size_t boff = static_cast<std::size_t>(b) * psqt_base_count;
+        for (std::size_t i = 0; i < psqt_base_count; ++i) {
+          const int v = static_cast<int>(psqt_base[i]) + static_cast<int>(psqt_delta[boff + i]);
+          next.per2_psqt[boff + i] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+        }
+      }
+    } else {
+      if (!in.read_vec(next.per2_psqt, psqt_count)) return false;
+    }
+  }
   if (!layered) {
     if (!in.read_vec(next.per1_simple_w1, static_cast<std::size_t>(out_buckets) * 2 * ft)) return false;
     if (!in.read(next.per1_simple_b1.data(), static_cast<std::size_t>(out_buckets) * 4)) return false;
@@ -797,7 +840,7 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
     std::vector<float> l2w_file;
     if (!in.read_vec(l1w_file, static_cast<std::size_t>(out_buckets) * kL2 * ft) ||
         !in.read_vec(next.per2_l1b, static_cast<std::size_t>(out_buckets) * kL2) ||
-        !in.read_vec(l2w_file, static_cast<std::size_t>(out_buckets) * kL3 * kL2) ||
+        !in.read_vec(l2w_file, static_cast<std::size_t>(out_buckets) * kL3 * l2_in) ||
         !in.read_vec(next.per2_l2b, static_cast<std::size_t>(out_buckets) * kL3) ||
         !in.read_vec(next.per2_l3w, static_cast<std::size_t>(out_buckets) * kL3) ||
         !in.read_vec(next.per2_l3b, static_cast<std::size_t>(out_buckets)))
@@ -813,9 +856,9 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
     next.per2_l2w.resize(l2w_file.size());
     for (int b = 0; b < out_buckets; ++b)
       for (int k = 0; k < kL3; ++k)
-        for (int j = 0; j < kL2; ++j)
-          next.per2_l2w[(static_cast<std::size_t>(b) * kL2 + j) * kL3 + k] =
-              l2w_file[(static_cast<std::size_t>(b) * kL3 + k) * kL2 + j];
+        for (int j = 0; j < l2_in; ++j)
+          next.per2_l2w[(static_cast<std::size_t>(b) * l2_in + j) * kL3 + k] =
+              l2w_file[(static_cast<std::size_t>(b) * kL3 + k) * l2_in + j];
 #if defined(__wasm_simd128__)
     next.per2_l1w16.reserve(next.per2_l1w.size());
     for (int b = 0; b < out_buckets; ++b) {
@@ -852,6 +895,14 @@ void Nnue::per2_add(NnueAccumulator& acc, Piece pc, Square sq) const {
     add2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), w0 + static_cast<std::size_t>(fw) * ft,
          w0 + static_cast<std::size_t>(fb) * ft, ft);
   }
+  if (net_.per2_has_psqt) {
+    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * 8;
+    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * 8;
+    for (int k = 0; k < 8; ++k) {
+      acc.psqt[WHITE][k] += pw[k];
+      acc.psqt[BLACK][k] += pb[k];
+    }
+  }
 }
 
 void Nnue::per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const {
@@ -868,6 +919,14 @@ void Nnue::per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const {
     sub2(acc.per1[WHITE].data(), acc.per1[BLACK].data(), w0 + static_cast<std::size_t>(fw) * ft,
          w0 + static_cast<std::size_t>(fb) * ft, ft);
   }
+  if (net_.per2_has_psqt) {
+    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * 8;
+    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * 8;
+    for (int k = 0; k < 8; ++k) {
+      acc.psqt[WHITE][k] -= pw[k];
+      acc.psqt[BLACK][k] -= pb[k];
+    }
+  }
 }
 
 void Nnue::per2_king_move(NnueAccumulator& acc, const Position& pos, Piece king, Square from, Square to) const {
@@ -875,14 +934,21 @@ void Nnue::per2_king_move(NnueAccumulator& acc, const Position& pos, Piece king,
   const Color them = ~us;
   const int ft = net_.per1_ft;
   auto update_side = [&](Color p) {
-    const std::size_t f_from = static_cast<std::size_t>(per2_feature(p, acc.king_bucket[p], acc.mirror[p], king, from)) * ft;
-    const std::size_t f_to = static_cast<std::size_t>(per2_feature(p, acc.king_bucket[p], acc.mirror[p], king, to)) * ft;
+    const int feat_from = per2_feature(p, acc.king_bucket[p], acc.mirror[p], king, from);
+    const int feat_to = per2_feature(p, acc.king_bucket[p], acc.mirror[p], king, to);
+    const std::size_t f_from = static_cast<std::size_t>(feat_from) * ft;
+    const std::size_t f_to = static_cast<std::size_t>(feat_to) * ft;
     if (net_.per2_i8) {
       sub_col_i8(acc.per1[p].data(), net_.per2_w0_i8.data() + f_from, ft);
       add_col_i8(acc.per1[p].data(), net_.per2_w0_i8.data() + f_to, ft);
     } else {
       sub_col(acc.per1[p].data(), net_.per2_w0.data() + f_from, ft);
       add_col(acc.per1[p].data(), net_.per2_w0.data() + f_to, ft);
+    }
+    if (net_.per2_has_psqt) {
+      const int16_t* pf = net_.per2_psqt.data() + static_cast<std::size_t>(feat_from) * 8;
+      const int16_t* pt = net_.per2_psqt.data() + static_cast<std::size_t>(feat_to) * 8;
+      for (int k = 0; k < 8; ++k) acc.psqt[p][k] += pt[k] - pf[k];
     }
   };
   // For the other side this king is an ordinary piece.
@@ -909,15 +975,18 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
     cache.acc.resize(static_cast<std::size_t>(slots) * ft);
     for (int s = 0; s < slots; ++s)
       std::copy(net_.per1_b0.begin(), net_.per1_b0.begin() + ft, cache.acc.begin() + static_cast<std::ptrdiff_t>(s) * ft);
+    cache.psqt.assign(slots, std::array<int32_t, 8>{});
     cache.pieces.assign(slots, std::array<Bitboard, 12>{});
   }
   const int bucket = acc.king_bucket[perspective];
   const int mirror = acc.mirror[perspective];
   const int slot = (static_cast<int>(perspective) * buckets + bucket) * 2 + (mirror ? 1 : 0);
   int16_t* entry = cache.acc.data() + static_cast<std::size_t>(slot) * ft;
+  auto& psqt_entry = cache.psqt[slot];
   auto& seen = cache.pieces[slot];
   if (net_.per2_i8) {
     const int8_t* w0 = net_.per2_w0_i8.data();
+    const int16_t* psqt = net_.per2_has_psqt ? net_.per2_psqt.data() : nullptr;
     for (int c = WHITE; c <= BLACK; ++c) {
       for (int pt = PAWN; pt <= KING; ++pt) {
         const Piece pc = make_piece(static_cast<Color>(c), static_cast<PieceType>(pt));
@@ -927,11 +996,21 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
         seen[pc] = now;
         while (added) {
           const Square sq = pop_lsb(added);
-          add_col_i8(entry, w0 + static_cast<std::size_t>(per2_feature(perspective, bucket, mirror, pc, sq)) * ft, ft);
+          const int feat = per2_feature(perspective, bucket, mirror, pc, sq);
+          add_col_i8(entry, w0 + static_cast<std::size_t>(feat) * ft, ft);
+          if (psqt) {
+            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * 8;
+            for (int k = 0; k < 8; ++k) psqt_entry[k] += pcol[k];
+          }
         }
         while (removed) {
           const Square sq = pop_lsb(removed);
-          sub_col_i8(entry, w0 + static_cast<std::size_t>(per2_feature(perspective, bucket, mirror, pc, sq)) * ft, ft);
+          const int feat = per2_feature(perspective, bucket, mirror, pc, sq);
+          sub_col_i8(entry, w0 + static_cast<std::size_t>(feat) * ft, ft);
+          if (psqt) {
+            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * 8;
+            for (int k = 0; k < 8; ++k) psqt_entry[k] -= pcol[k];
+          }
         }
       }
     }
@@ -956,6 +1035,7 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
     }
   }
   std::memcpy(acc.per1[perspective].data(), entry, static_cast<std::size_t>(ft) * sizeof(int16_t));
+  if (net_.per2_has_psqt) acc.psqt[perspective] = psqt_entry;
 }
 
 void Nnue::per2_refresh(const Position& pos, NnueAccumulator& acc) const {
@@ -1004,23 +1084,54 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
     }
 
     if (is_i8) {
+      const int16_t* psqt = net_.per2_has_psqt ? net_.per2_psqt.data() : nullptr;
       for (int i = anc + 1; i <= ply; ++i) {
         const NnueDirtyPieces& d = stack[i].dirty;
         const int16_t* src = stack[i - 1].acc.per1[p].data();
         int16_t* dst = stack[i].acc.per1[p].data();
         const int bucket = stack[i].acc.king_bucket[p];
         const int mirror = stack[i].acc.mirror[p];
-        auto col = [&](Piece pc, Square sq) -> const int8_t* {
-          return w0_8 + static_cast<std::size_t>(per2_feature(p, bucket, mirror, pc, sq)) * ft;
-        };
+        auto feat = [&](Piece pc, Square sq) -> int { return per2_feature(p, bucket, mirror, pc, sq); };
+        auto col = [&](int f) -> const int8_t* { return w0_8 + static_cast<std::size_t>(f) * ft; };
         if (d.num_sub == 1 && d.num_add == 1) {
-          sub1_add1_i8(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.add_pc[0], d.add_sq[0]), ft);
+          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
+          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
+          sub1_add1_i8(dst, src, col(s0), col(a0), ft);
+          if (psqt) {
+            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
+            int32_t* pdst = stack[i].acc.psqt[p].data();
+            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
+            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
+            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] + pa0[k];
+          }
         } else if (d.num_sub == 2 && d.num_add == 1) {
-          sub2_add1_i8(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.sub_pc[1], d.sub_sq[1]),
-                       col(d.add_pc[0], d.add_sq[0]), ft);
+          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
+          const int s1 = feat(d.sub_pc[1], d.sub_sq[1]);
+          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
+          sub2_add1_i8(dst, src, col(s0), col(s1), col(a0), ft);
+          if (psqt) {
+            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
+            int32_t* pdst = stack[i].acc.psqt[p].data();
+            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
+            const int16_t* ps1 = psqt + static_cast<std::size_t>(s1) * 8;
+            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
+            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] - ps1[k] + pa0[k];
+          }
         } else if (d.num_sub == 2 && d.num_add == 2) {
-          sub2_add2_i8(dst, src, col(d.sub_pc[0], d.sub_sq[0]), col(d.sub_pc[1], d.sub_sq[1]),
-                       col(d.add_pc[0], d.add_sq[0]), col(d.add_pc[1], d.add_sq[1]), ft);
+          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
+          const int s1 = feat(d.sub_pc[1], d.sub_sq[1]);
+          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
+          const int a1 = feat(d.add_pc[1], d.add_sq[1]);
+          sub2_add2_i8(dst, src, col(s0), col(s1), col(a0), col(a1), ft);
+          if (psqt) {
+            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
+            int32_t* pdst = stack[i].acc.psqt[p].data();
+            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
+            const int16_t* ps1 = psqt + static_cast<std::size_t>(s1) * 8;
+            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
+            const int16_t* pa1 = psqt + static_cast<std::size_t>(a1) * 8;
+            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] - ps1[k] + pa0[k] + pa1[k];
+          }
         }
         stack[i].computed[p] = true;
       }
@@ -1085,24 +1196,43 @@ int Nnue::per2_evaluate(const NnueAccumulator& acc, Color stm) const {
 
   const float dequant = net_.per2_l1_dequant;
   const float* l1b = net_.per2_l1b.data() + bucket * kL2;
-  float h1[kL2];
-  for (int j = 0; j < kL2; ++j) {
-    const float x = std::clamp(static_cast<float>(l1[j]) * dequant + l1b[j], 0.0f, 1.0f);
-    h1[j] = x * x;
-  }
   float h2[kL3];
   const float* l2b = net_.per2_l2b.data() + bucket * kL3;
-  const float* l2w = net_.per2_l2w.data() + static_cast<std::size_t>(bucket) * kL2 * kL3;
-  for (int k = 0; k < kL3; ++k) h2[k] = l2b[k];
-  for (int j = 0; j < kL2; ++j)
-    for (int k = 0; k < kL3; ++k) h2[k] += l2w[j * kL3 + k] * h1[j];
+  float skip = 0.0f;
+  if (net_.per2_v3) {
+    float h1[NnueNet::kPer2L2V3In];
+    for (int j = 0; j < 15; ++j) {
+      const float x = std::clamp(static_cast<float>(l1[j]) * dequant + l1b[j], 0.0f, 1.0f);
+      h1[j] = x * x;
+      h1[15 + j] = x;
+    }
+    skip = static_cast<float>(l1[15]) * dequant + l1b[15];
+    const float* l2w = net_.per2_l2w.data() + static_cast<std::size_t>(bucket) * NnueNet::kPer2L2V3In * kL3;
+    for (int k = 0; k < kL3; ++k) h2[k] = l2b[k];
+    for (int j = 0; j < NnueNet::kPer2L2V3In; ++j)
+      for (int k = 0; k < kL3; ++k) h2[k] += l2w[j * kL3 + k] * h1[j];
+  } else {
+    float h1[kL2];
+    for (int j = 0; j < kL2; ++j) {
+      const float x = std::clamp(static_cast<float>(l1[j]) * dequant + l1b[j], 0.0f, 1.0f);
+      h1[j] = x * x;
+    }
+    const float* l2w = net_.per2_l2w.data() + static_cast<std::size_t>(bucket) * kL2 * kL3;
+    for (int k = 0; k < kL3; ++k) h2[k] = l2b[k];
+    for (int j = 0; j < kL2; ++j)
+      for (int k = 0; k < kL3; ++k) h2[k] += l2w[j * kL3 + k] * h1[j];
+  }
   for (int k = 0; k < kL3; ++k) {
     const float x = std::clamp(h2[k], 0.0f, 1.0f);
     h2[k] = x * x;
   }
   const float* l3w = net_.per2_l3w.data() + bucket * kL3;
-  float out = net_.per2_l3b[bucket];
+  float out = net_.per2_l3b[bucket] + skip;
   for (int k = 0; k < kL3; ++k) out += l3w[k] * h2[k];
+  if (net_.per2_has_psqt) {
+    out += static_cast<float>(acc.psqt[stm][bucket] - acc.psqt[~stm][bucket]) *
+           (1.0f / static_cast<float>(NnueNet::kPer2PsqtScale));
+  }
   return static_cast<int>(out * static_cast<float>(net_.per1_scale));
 }
 

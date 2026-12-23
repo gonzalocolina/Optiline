@@ -52,7 +52,9 @@ struct NnueNet {
   static constexpr int kPer2MaxFt = kPer1Acc;
   static constexpr int kPer2MaxInBuckets = 32;
   static constexpr int kPer2L2 = 16;
+  static constexpr int kPer2L2V3In = 30;  // 15 SCReLU + 15 CReLU (l1[15] is linear skip)
   static constexpr int kPer2L3 = 32;
+  static constexpr int kPer2PsqtScale = 128;
   static constexpr int kPer1L2 = 32;
   static constexpr int kPer1L3 = 32;
   static constexpr int kPer1L2Act = 2 * kPer1L2;
@@ -108,13 +110,16 @@ struct NnueNet {
   // per1_out_buckets, per1_simple_w1/b1 and per1_fast carry over unchanged.
   bool per2 = false;
   bool per2_layered = false;
+  bool per2_v3 = false;
+  bool per2_has_psqt = false;
   bool per2_i8 = false;
   int per2_in_buckets = 1;
   int per2_pair_shift = 0;
   std::array<uint8_t, 32> per2_layout{};   // as stored: rank-major, files a–d
   std::array<uint8_t, 64> per2_bucket{};   // expanded to every king square
   std::vector<int16_t> per2_w0{};          // v1: [in_buckets * 768][ft] int16
-  std::vector<int8_t> per2_w0_i8{};        // v2: [in_buckets * 768][ft] int8
+  std::vector<int8_t> per2_w0_i8{};        // v2/v3: [in_buckets * 768][ft] int8
+  std::vector<int16_t> per2_psqt{};        // v3: [in_buckets * 768][8] int16 (scale kPer2PsqtScale)
   // Layered head. l1w is regrouped for the sparse kernel:
   // [out bucket][ft / 4 input chunks][kPer2L2 outputs][4 inputs].
   std::vector<int8_t> per2_l1w{};
@@ -140,6 +145,7 @@ struct NnueRefreshCache {
   int ft = 0;
   int slots = 0;
   std::vector<int16_t> acc{};                     // [slot][ft]
+  std::vector<std::array<int32_t, 8>> psqt{};     // [slot][8] (v3 PSQT)
   std::vector<std::array<Bitboard, 12>> pieces{};  // [slot][piece]
 };
 
@@ -147,6 +153,7 @@ struct NnueAccumulator {
   alignas(32) std::array<int16_t, NnueNet::kHidden> v{};
   alignas(32) std::array<std::array<int16_t, NnueNet::kHidden>, 2> half{};
   alignas(32) std::array<std::array<int16_t, NnueNet::kPer1Acc>, 2> per1{};
+  alignas(32) std::array<std::array<int32_t, 8>, 2> psqt{};
   std::array<uint8_t, 2> king_bucket{};
   std::array<uint8_t, 2> mirror{};
   uint8_t piece_count = 0;
