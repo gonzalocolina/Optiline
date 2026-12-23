@@ -17,17 +17,20 @@ namespace {
 
 const char* PieceChars = "PNBRQKpnbrqk";
 
-int castling_mask_for_square(Square s) {
-  switch (s) {
-    case SQ_A1: return WHITE_OOO;
-    case SQ_E1: return WHITE_OO | WHITE_OOO;
-    case SQ_H1: return WHITE_OO;
-    case SQ_A8: return BLACK_OOO;
-    case SQ_E8: return BLACK_OO | BLACK_OOO;
-    case SQ_H8: return BLACK_OO;
-    default: return 0;
-  }
-}
+constexpr uint8_t kWAll = static_cast<uint8_t>(WHITE_OO) | static_cast<uint8_t>(WHITE_OOO);
+constexpr uint8_t kBAll = static_cast<uint8_t>(BLACK_OO) | static_cast<uint8_t>(BLACK_OOO);
+constexpr uint8_t kCastlingMask[64] = {
+    static_cast<uint8_t>(WHITE_OOO), 0, 0, 0, kWAll, 0, 0, static_cast<uint8_t>(WHITE_OO),
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    static_cast<uint8_t>(BLACK_OOO), 0, 0, 0, kBAll, 0, 0, static_cast<uint8_t>(BLACK_OO),
+};
+
+inline int castling_mask_for_square(Square s) { return kCastlingMask[static_cast<int>(s)]; }
 
 void validate_kings_and_castling(const Position& pos, CastlingRights cr) {
   if (pos.piece_count(WHITE, KING) != 1 || pos.piece_count(BLACK, KING) != 1)
@@ -314,7 +317,14 @@ Key Position::compute_key() const {
 }
 
 void Position::update_checkers() {
-  checkers_ = attackers_to(king_square(side_)) & pieces(~side_);
+  const Color us = side_;
+  const Color them = ~us;
+  const Square ksq = king_square(us);
+  const Bitboard occ = occupied_;
+  checkers_ = (pawn_attacks_bb(us, ksq) & pieces(them, PAWN)) |
+              (knight_attacks_bb(ksq) & pieces(them, KNIGHT)) |
+              (bishop_attacks_bb(ksq, occ) & (pieces(them, BISHOP) | pieces(them, QUEEN))) |
+              (rook_attacks_bb(ksq, occ) & (pieces(them, ROOK) | pieces(them, QUEEN)));
   blockers_valid_ = false;
   attacks_valid_ = false;
 }
@@ -435,64 +445,58 @@ void Position::do_move(Move m, StateInfo& st) {
   st.checkers = checkers_;
   st.repetition_start = repetition_start_;
 
-  // Predict the successor key before any piece-list or checker work so the
-  // transposition table can be fetched during the move itself.
+  // Compute the successor key in one pass before piece-list or checker work so
+  // the transposition table prefetch overlaps the board update without double-XORing.
   const Square from = m.from();
   const Square to = m.to();
   const Piece pc = board_[from];
   const Color us = side_;
-  Key predicted = key_ ^ Zobrist::side;
-  if (ep_square_ != SQ_NONE) predicted ^= Zobrist::enpassant[file_of(ep_square_)];
+  const Color them = ~us;
+  Key next_key = key_ ^ Zobrist::side;
+  if (ep_square_ != SQ_NONE) {
+    next_key ^= Zobrist::enpassant[file_of(ep_square_)];
+    ep_square_ = SQ_NONE;
+  }
+  const CastlingRights next_castling =
+      static_cast<CastlingRights>(castling_ & ~(kCastlingMask[static_cast<int>(from)] | kCastlingMask[static_cast<int>(to)]));
+  if (next_castling != castling_) {
+    next_key ^= Zobrist::castling[castling_] ^ Zobrist::castling[next_castling];
+  }
+
+  Square ep_next = SQ_NONE;
   if (m.is_castle()) {
     const bool kingside = file_of(to) > file_of(from);
     const Square rfrom = kingside ? (us == WHITE ? SQ_H1 : SQ_H8) : (us == WHITE ? SQ_A1 : SQ_A8);
     const Square rto = kingside ? (us == WHITE ? SQ_F1 : SQ_F8) : (us == WHITE ? SQ_D1 : SQ_D8);
     const Piece rook = board_[rfrom];
-    predicted ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
-    predicted ^= Zobrist::psq[rook][rfrom] ^ Zobrist::psq[rook][rto];
+    next_key ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to] ^ Zobrist::psq[rook][rfrom] ^ Zobrist::psq[rook][rto];
   } else {
     if (m.is_ep()) {
       const Square cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
-      predicted ^= Zobrist::psq[board_[cap_sq]][cap_sq];
+      next_key ^= Zobrist::psq[board_[cap_sq]][cap_sq];
     } else if (board_[to] != NO_PIECE) {
-      predicted ^= Zobrist::psq[board_[to]][to];
+      next_key ^= Zobrist::psq[board_[to]][to];
     }
-    predicted ^= Zobrist::psq[pc][from];
-    if (m.is_promotion())
-      predicted ^= Zobrist::psq[make_piece(us, m.promotion())][to];
-    else
-      predicted ^= Zobrist::psq[pc][to];
-    if (m.is_double_push())
-      predicted ^= Zobrist::enpassant[file_of(static_cast<Square>((static_cast<int>(from) + static_cast<int>(to)) / 2))];
+    const Piece placed = m.is_promotion() ? make_piece(us, m.promotion()) : pc;
+    next_key ^= Zobrist::psq[pc][from] ^ Zobrist::psq[placed][to];
+    if (m.is_double_push()) {
+      ep_next = static_cast<Square>((static_cast<int>(from) + static_cast<int>(to)) / 2);
+      next_key ^= Zobrist::enpassant[file_of(ep_next)];
+    }
   }
-  CastlingRights predicted_castling = castling_;
-  predicted_castling = static_cast<CastlingRights>(predicted_castling & ~castling_mask_for_square(from));
-  predicted_castling = static_cast<CastlingRights>(predicted_castling & ~castling_mask_for_square(to));
-  if (m.is_ep() || (!m.is_castle() && board_[to] != NO_PIECE))
-    predicted_castling = static_cast<CastlingRights>(predicted_castling & ~castling_mask_for_square(to));
-  predicted ^= Zobrist::castling[castling_] ^ Zobrist::castling[predicted_castling];
-  prefetch_position_key(predicted);
-
-  key_ ^= Zobrist::side;
-  if (ep_square_ != SQ_NONE) {
-    key_ ^= Zobrist::enpassant[file_of(ep_square_)];
-    ep_square_ = SQ_NONE;
-  }
-
-  Color them = ~us;
+  prefetch_position_key(next_key);
+  key_ = next_key;
 
   ++halfmove_;
   if (type_of(pc) == PAWN || m.is_capture() || m.is_ep()) halfmove_ = 0;
 
   NnueDirtyPieces dirty{};
   if (m.is_castle()) {
-    bool kingside = file_of(to) > file_of(from);
-    Square rfrom = kingside ? (us == WHITE ? SQ_H1 : SQ_H8) : (us == WHITE ? SQ_A1 : SQ_A8);
-    Square rto = kingside ? (us == WHITE ? SQ_F1 : SQ_F8) : (us == WHITE ? SQ_D1 : SQ_D8);
-    key_ ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+    const bool kingside = file_of(to) > file_of(from);
+    const Square rfrom = kingside ? (us == WHITE ? SQ_H1 : SQ_H8) : (us == WHITE ? SQ_A1 : SQ_A8);
+    const Square rto = kingside ? (us == WHITE ? SQ_F1 : SQ_F8) : (us == WHITE ? SQ_D1 : SQ_D8);
     move_piece(from, to);
-    Piece rook = board_[rfrom];
-    key_ ^= Zobrist::psq[rook][rfrom] ^ Zobrist::psq[rook][rto];
+    const Piece rook = board_[rfrom];
     move_piece(rfrom, rto);
     if (nnue_lazy_) {
       dirty.num_sub = 2;
@@ -507,15 +511,12 @@ void Position::do_move(Move m, StateInfo& st) {
     if (m.is_ep()) {
       cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
       st.captured = board_[cap_sq];
-      key_ ^= Zobrist::psq[st.captured][cap_sq];
       remove_piece(cap_sq);
     } else if (board_[to] != NO_PIECE) {
       st.captured = board_[to];
-      key_ ^= Zobrist::psq[st.captured][to];
       remove_piece(to);
     }
 
-    key_ ^= Zobrist::psq[pc][from];
     move_piece(from, to);
 
     Piece placed = pc;
@@ -523,9 +524,6 @@ void Position::do_move(Move m, StateInfo& st) {
       remove_piece(to);
       placed = make_piece(us, m.promotion());
       put_piece(placed, to);
-      key_ ^= Zobrist::psq[placed][to];
-    } else {
-      key_ ^= Zobrist::psq[pc][to];
     }
 
     if (nnue_lazy_) {
@@ -543,10 +541,7 @@ void Position::do_move(Move m, StateInfo& st) {
       dirty.add_sq[0] = to;
     }
 
-    if (m.is_double_push()) {
-      ep_square_ = static_cast<Square>((from + to) / 2);
-      key_ ^= Zobrist::enpassant[file_of(ep_square_)];
-    }
+    ep_square_ = ep_next;
   }
 
   if (nnue_lazy_) {
@@ -576,11 +571,7 @@ void Position::do_move(Move m, StateInfo& st) {
     acc_ply_ = next_ply;
   }
 
-  key_ ^= Zobrist::castling[castling_];
-  castling_ &= ~castling_mask_for_square(from);
-  castling_ &= ~castling_mask_for_square(to);
-  if (st.captured != NO_PIECE) castling_ &= ~castling_mask_for_square(to);
-  key_ ^= Zobrist::castling[castling_];
+  castling_ = next_castling;
   if (type_of(pc) == PAWN || st.captured != NO_PIECE || m.is_ep() || castling_ != st.castling)
     repetition_start_ = history_keys_.size();
 
@@ -590,8 +581,8 @@ void Position::do_move(Move m, StateInfo& st) {
   update_checkers();
   history_keys_.push_back(key_);
 #ifndef NDEBUG
-  if (predicted != key_) {
-    std::fprintf(stderr, "prefetch key mismatch\n");
+  if (key_ != compute_key()) {
+    std::fprintf(stderr, "incremental key mismatch\n");
     std::abort();
   }
 #endif
