@@ -19,9 +19,11 @@ struct MoveList {
 void generate_legal(const Position& pos, MoveList& list);
 void generate_legal_evasions(const Position& pos, MoveList& list);
 void generate_legal_noisy(const Position& pos, MoveList& list);
+void generate_legal_quiets(const Position& pos, MoveList& list);
 void generate_captures(const Position& pos, MoveList& list);
 void generate_noisy(const Position& pos, MoveList& list);
 void generate_pseudo_legal(const Position& pos, MoveList& list);
+bool is_legal_move(const Position& pos, Move m);
 
 std::string move_to_uci(Move m);
 Move parse_uci_move(const Position& pos, const std::string& uci);

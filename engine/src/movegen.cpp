@@ -348,10 +348,247 @@ void generate_legal_evasions(const Position& pos, MoveList& list) {
   filter_legal(pos, candidates, list);
 }
 
+template <Color Us>
+void generate_pawn_quiets(const Position& pos, MoveList& list) {
+  constexpr Bitboard Rank3 = Us == WHITE ? 0x0000000000FF0000ULL : 0x0000FF0000000000ULL;
+  constexpr Bitboard PromoRank = Us == WHITE ? Rank8BB : Rank1BB;
+  constexpr int Up = Us == WHITE ? 8 : -8;
+
+  const Bitboard pawns = pos.pieces(Us, PAWN);
+  const Bitboard empty = ~pos.occupied();
+  const Bitboard single = (Us == WHITE ? shift_north(pawns) : shift_south(pawns)) & empty;
+  Bitboard doubles = (Us == WHITE ? shift_north(single & Rank3) : shift_south(single & Rank3)) & empty;
+  Bitboard quiet = single & ~PromoRank;
+
+  while (quiet) {
+    const Square to = pop_lsb(quiet);
+    const Square from = static_cast<Square>(static_cast<int>(to) - Up);
+    list.add(Move::make(from, to));
+  }
+  while (doubles) {
+    const Square to = pop_lsb(doubles);
+    const Square from = static_cast<Square>(static_cast<int>(to) - 2 * Up);
+    list.add(Move::make(from, to, NO_PIECE_TYPE, MF_DOUBLE));
+  }
+}
+
+template <Color Us, bool CheckKing>
+void generate_piece_quiets(const Position& pos, MoveList& list) {
+  const Bitboard empty = ~pos.occupied();
+  const Bitboard occ = pos.occupied();
+
+  Bitboard knights = pos.pieces(Us, KNIGHT);
+  while (knights) {
+    const Square from = pop_lsb(knights);
+    Bitboard att = knight_attacks_bb(from) & empty;
+    while (att) list.add(Move::make(from, pop_lsb(att)));
+  }
+
+  auto emit_slider = [&](Bitboard pieces, auto attacks_fn) {
+    while (pieces) {
+      const Square from = pop_lsb(pieces);
+      Bitboard att = attacks_fn(from, occ) & empty;
+      while (att) list.add(Move::make(from, pop_lsb(att)));
+    }
+  };
+
+  emit_slider(pos.pieces(Us, BISHOP), bishop_attacks_bb);
+  emit_slider(pos.pieces(Us, ROOK), rook_attacks_bb);
+  emit_slider(pos.pieces(Us, QUEEN), queen_attacks_bb);
+
+  const Square ksq = pos.king_square(Us);
+  Bitboard katt = king_attacks_bb(ksq) & empty;
+  while (katt) {
+    const Move m = Move::make(ksq, pop_lsb(katt));
+    if constexpr (CheckKing) {
+      if (!legal_king_move(pos, m)) continue;
+    }
+    list.add(m);
+  }
+
+  if (!pos.in_check()) {
+    if constexpr (Us == WHITE) {
+      if ((pos.castling_rights() & WHITE_OO) && pos.piece_on(SQ_H1) == W_ROOK &&
+          !(occ & (square_bb(SQ_F1) | square_bb(SQ_G1))) &&
+          !pos.is_square_attacked(SQ_E1, BLACK, occ) && !pos.is_square_attacked(SQ_F1, BLACK, occ) &&
+          !pos.is_square_attacked(SQ_G1, BLACK, occ)) {
+        list.add(Move::make(SQ_E1, SQ_G1, NO_PIECE_TYPE, MF_CASTLE));
+      }
+      if ((pos.castling_rights() & WHITE_OOO) && pos.piece_on(SQ_A1) == W_ROOK &&
+          !(occ & (square_bb(SQ_D1) | square_bb(SQ_C1) | square_bb(SQ_B1))) &&
+          !pos.is_square_attacked(SQ_E1, BLACK, occ) && !pos.is_square_attacked(SQ_D1, BLACK, occ) &&
+          !pos.is_square_attacked(SQ_C1, BLACK, occ)) {
+        list.add(Move::make(SQ_E1, SQ_C1, NO_PIECE_TYPE, MF_CASTLE));
+      }
+    } else {
+      if ((pos.castling_rights() & BLACK_OO) && pos.piece_on(SQ_H8) == B_ROOK &&
+          !(occ & (square_bb(SQ_F8) | square_bb(SQ_G8))) &&
+          !pos.is_square_attacked(SQ_E8, WHITE, occ) && !pos.is_square_attacked(SQ_F8, WHITE, occ) &&
+          !pos.is_square_attacked(SQ_G8, WHITE, occ)) {
+        list.add(Move::make(SQ_E8, SQ_G8, NO_PIECE_TYPE, MF_CASTLE));
+      }
+      if ((pos.castling_rights() & BLACK_OOO) && pos.piece_on(SQ_A8) == B_ROOK &&
+          !(occ & (square_bb(SQ_D8) | square_bb(SQ_C8) | square_bb(SQ_B8))) &&
+          !pos.is_square_attacked(SQ_E8, WHITE, occ) && !pos.is_square_attacked(SQ_D8, WHITE, occ) &&
+          !pos.is_square_attacked(SQ_C8, WHITE, occ)) {
+        list.add(Move::make(SQ_E8, SQ_C8, NO_PIECE_TYPE, MF_CASTLE));
+      }
+    }
+  }
+}
+
 void generate_legal_noisy(const Position& pos, MoveList& list) {
   MoveList pseudo;
   generate_noisy(pos, pseudo);
   filter_legal(pos, pseudo, list);
+}
+
+void generate_legal_quiets(const Position& pos, MoveList& list) {
+  if (pos.checkers() == 0 && pos.blockers_for_king() == 0) {
+    list.size = 0;
+    if (pos.side_to_move() == WHITE) {
+      generate_pawn_quiets<WHITE>(pos, list);
+      generate_piece_quiets<WHITE, true>(pos, list);
+    } else {
+      generate_pawn_quiets<BLACK>(pos, list);
+      generate_piece_quiets<BLACK, true>(pos, list);
+    }
+    return;
+  }
+  MoveList pseudo;
+  if (pos.side_to_move() == WHITE) {
+    generate_pawn_quiets<WHITE>(pos, pseudo);
+    generate_piece_quiets<WHITE, false>(pos, pseudo);
+  } else {
+    generate_pawn_quiets<BLACK>(pos, pseudo);
+    generate_piece_quiets<BLACK, false>(pos, pseudo);
+  }
+  filter_legal(pos, pseudo, list);
+}
+
+bool is_legal_move(const Position& pos, Move m) {
+  if (!m || (m.raw & ~Move::kEncodingMask) != 0) return false;
+  const int flags = m.flags();
+  if (flags & ~(MF_CAPTURE | MF_DOUBLE | MF_EP | MF_CASTLE | MF_PROMO)) return false;
+
+  const Color us = pos.side_to_move();
+  const Color them = ~us;
+  const Square from = m.from();
+  const Square to = m.to();
+  if (from == to) return false;
+
+  const Piece pc = pos.piece_on(from);
+  if (pc == NO_PIECE || color_of(pc) != us) return false;
+  const PieceType pt = type_of(pc);
+  const Piece dst = pos.piece_on(to);
+  if (dst != NO_PIECE && (color_of(dst) == us || type_of(dst) == KING)) return false;
+
+  const bool is_cap = (flags & MF_CAPTURE) != 0;
+  const bool is_ep = (flags & MF_EP) != 0;
+  const bool is_promo = (flags & MF_PROMO) != 0;
+  const bool is_double = (flags & MF_DOUBLE) != 0;
+  const bool is_castle = (flags & MF_CASTLE) != 0;
+
+  if (!is_promo && m.promotion() != NO_PIECE_TYPE) return false;
+  if (is_promo) {
+    const PieceType pr = m.promotion();
+    if (pr < KNIGHT || pr > QUEEN) return false;
+  }
+
+  if (is_castle) {
+    if (pt != KING || flags != MF_CASTLE || pos.in_check()) return false;
+    const Bitboard occ = pos.occupied();
+    if (us == WHITE) {
+      if (from != SQ_E1) return false;
+      if (to == SQ_G1) {
+        return (pos.castling_rights() & WHITE_OO) && pos.piece_on(SQ_H1) == W_ROOK &&
+               !(occ & (square_bb(SQ_F1) | square_bb(SQ_G1))) &&
+               !pos.is_square_attacked(SQ_E1, BLACK, occ) && !pos.is_square_attacked(SQ_F1, BLACK, occ) &&
+               !pos.is_square_attacked(SQ_G1, BLACK, occ);
+      }
+      if (to == SQ_C1) {
+        return (pos.castling_rights() & WHITE_OOO) && pos.piece_on(SQ_A1) == W_ROOK &&
+               !(occ & (square_bb(SQ_D1) | square_bb(SQ_C1) | square_bb(SQ_B1))) &&
+               !pos.is_square_attacked(SQ_E1, BLACK, occ) && !pos.is_square_attacked(SQ_D1, BLACK, occ) &&
+               !pos.is_square_attacked(SQ_C1, BLACK, occ);
+      }
+      return false;
+    } else {
+      if (from != SQ_E8) return false;
+      if (to == SQ_G8) {
+        return (pos.castling_rights() & BLACK_OO) && pos.piece_on(SQ_H8) == B_ROOK &&
+               !(occ & (square_bb(SQ_F8) | square_bb(SQ_G8))) &&
+               !pos.is_square_attacked(SQ_E8, WHITE, occ) && !pos.is_square_attacked(SQ_F8, WHITE, occ) &&
+               !pos.is_square_attacked(SQ_G8, WHITE, occ);
+      }
+      if (to == SQ_C8) {
+        return (pos.castling_rights() & BLACK_OOO) && pos.piece_on(SQ_A8) == B_ROOK &&
+               !(occ & (square_bb(SQ_D8) | square_bb(SQ_C8) | square_bb(SQ_B8))) &&
+               !pos.is_square_attacked(SQ_E8, WHITE, occ) && !pos.is_square_attacked(SQ_D8, WHITE, occ) &&
+               !pos.is_square_attacked(SQ_C8, WHITE, occ);
+      }
+      return false;
+    }
+  }
+
+  if (is_ep) {
+    if (pt != PAWN || flags != (MF_CAPTURE | MF_EP) || dst != NO_PIECE || to != pos.ep_square()) return false;
+    if (!(pawn_attacks_bb(them, to) & square_bb(from))) return false;
+    return !leaves_king_in_check(const_cast<Position&>(pos), m);
+  }
+
+  if (is_cap != (dst != NO_PIECE)) return false;
+
+  if (pt == PAWN) {
+    const int up = (us == WHITE) ? 8 : -8;
+    const bool promo_rank = (us == WHITE) ? (rank_of(to) == 7) : (rank_of(to) == 0);
+    if (is_promo != promo_rank) return false;
+    if (is_cap) {
+      if (is_double) return false;
+      if (!(pawn_attacks_bb(us, from) & square_bb(to))) return false;
+    } else if (is_double) {
+      if (is_promo) return false;
+      const int start_rank = (us == WHITE) ? 1 : 6;
+      if (rank_of(from) != start_rank || static_cast<int>(to) != static_cast<int>(from) + 2 * up) return false;
+      if (pos.piece_on(static_cast<Square>(static_cast<int>(from) + up)) != NO_PIECE) return false;
+    } else {
+      if (static_cast<int>(to) != static_cast<int>(from) + up) return false;
+    }
+  } else {
+    if (is_promo || is_double) return false;
+    const Bitboard to_bb = square_bb(to);
+    switch (pt) {
+      case KNIGHT:
+        if (!(knight_attacks_bb(from) & to_bb)) return false;
+        break;
+      case BISHOP:
+        if (!(bishop_attacks_bb(from, pos.occupied()) & to_bb)) return false;
+        break;
+      case ROOK:
+        if (!(rook_attacks_bb(from, pos.occupied()) & to_bb)) return false;
+        break;
+      case QUEEN:
+        if (!(queen_attacks_bb(from, pos.occupied()) & to_bb)) return false;
+        break;
+      case KING:
+        if (!(king_attacks_bb(from) & to_bb)) return false;
+        return legal_king_move(pos, m);
+      default:
+        return false;
+    }
+  }
+
+  const Square king = pos.king_square(us);
+  const Bitboard checkers = pos.checkers();
+  if (checkers) {
+    if (popcount(checkers) >= 2) return false;
+    const Square checker = lsb(checkers);
+    const Bitboard evasion_mask = square_bb(checker) | between_bb(king, checker);
+    if (!(evasion_mask & square_bb(to))) return false;
+  }
+  const Bitboard pinned = pos.blockers_for_king();
+  if ((pinned & square_bb(from)) && !(line_bb(king, from) & square_bb(to))) return false;
+  return true;
 }
 
 std::string move_to_uci(Move m) {

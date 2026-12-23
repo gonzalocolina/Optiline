@@ -212,6 +212,216 @@ struct MovePicker {
   }
 };
 
+// Staged picker for normal (non-evasion, unrestricted) search nodes: tries TT
+// move before any movegen, then noisy moves before generating quiets, then
+// killers/countermove before generating the remaining quiets, and defers
+// threats_against() until a quiet move is actually scored or searched.
+struct StagedMovePicker {
+  enum Stage {
+    STAGE_TT,
+    STAGE_GEN_NOISY,
+    STAGE_GOOD_NOISY,
+    STAGE_KILLERS,
+    STAGE_GEN_QUIETS,
+    STAGE_QUIETS,
+    STAGE_BAD_NOISY,
+    STAGE_PRELOADED,
+    STAGE_PRELOADED_QUIETS,
+    STAGE_DONE,
+  };
+
+  MoveList list;
+  int scores[MAX_MOVES];
+  uint32_t bad[MAX_MOVES];
+  Move tt_move{};
+  Move killers[3]{};
+  int stage = STAGE_TT;
+  int index = 0;
+  int end = 0;
+  int killer_index = 0;
+  int bad_count = 0;
+  int bad_index = 0;
+  int see_div = 36;
+
+  void init_staged(Move tt, Move k0, Move k1, Move cm, int sdiv) {
+    tt_move = tt;
+    killers[0] = k0;
+    killers[1] = k1;
+    killers[2] = cm;
+    see_div = sdiv;
+    stage = STAGE_TT;
+    index = end = killer_index = bad_count = bad_index = 0;
+  }
+
+  template <typename ScoreFn>
+  void init_preloaded(int sdiv, ScoreFn&& score) {
+    see_div = sdiv;
+    stage = STAGE_PRELOADED;
+    index = end = bad_count = bad_index = 0;
+    for (int i = 0; i < list.size; ++i) {
+      int s = 0;
+      if (!score(list.moves[i], s)) continue;
+      std::swap(list.moves[i], list.moves[end]);
+      scores[end++] = s;
+    }
+  }
+
+  template <typename CaptureFn, typename QuietFn, typename EnsureThreatsFn>
+  Move next(const Position& pos, bool lazy_see, bool skip_quiets, CaptureFn&& cap_score, QuietFn&& quiet_score,
+            EnsureThreatsFn&& ensure_threats, int& gen_count) {
+    while (true) {
+      switch (stage) {
+        case STAGE_TT:
+          stage = STAGE_GEN_NOISY;
+          if (tt_move && is_legal_move(pos, tt_move)) return tt_move;
+          break;
+
+        case STAGE_GEN_NOISY: {
+          generate_legal_noisy(pos, list);
+          gen_count += list.size;
+          end = 0;
+          for (int i = 0; i < list.size; ++i) {
+            const Move m = list.moves[i];
+            if (m == tt_move) continue;
+            list.moves[end] = m;
+            scores[end++] = kGoodNoisyScore + cap_score(m);
+          }
+          index = 0;
+          stage = STAGE_GOOD_NOISY;
+          break;
+        }
+
+        case STAGE_GOOD_NOISY:
+          while (index < end) {
+            int best = index;
+            for (int i = index + 1; i < end; ++i)
+              if (scores[i] > scores[best]) best = i;
+            if (best != index) {
+              std::swap(list.moves[index], list.moves[best]);
+              std::swap(scores[index], scores[best]);
+            }
+            const int s = scores[index];
+            const Move m = list.moves[index++];
+            if (lazy_see && !see_ge(pos, m, -(s - kGoodNoisyScore) / see_div)) {
+              bad[bad_count++] = m.raw;
+              continue;
+            }
+            return m;
+          }
+          stage = STAGE_KILLERS;
+          break;
+
+        case STAGE_KILLERS:
+          if (skip_quiets) {
+            stage = STAGE_BAD_NOISY;
+            break;
+          }
+          while (killer_index < 3) {
+            const Move km = killers[killer_index++];
+            if (!km || km == tt_move || is_noisy(km)) continue;
+            bool dup = false;
+            for (int j = 0; j < killer_index - 1; ++j)
+              if (killers[j] == km) dup = true;
+            if (dup) continue;
+            if (is_legal_move(pos, km)) return km;
+          }
+          stage = STAGE_GEN_QUIETS;
+          break;
+
+        case STAGE_GEN_QUIETS:
+          if (skip_quiets) {
+            stage = STAGE_BAD_NOISY;
+            break;
+          }
+          generate_legal_quiets(pos, list);
+          gen_count += list.size;
+          ensure_threats();
+          end = 0;
+          for (int i = 0; i < list.size; ++i) {
+            const Move m = list.moves[i];
+            if (m == tt_move || m == killers[0] || m == killers[1] || m == killers[2]) continue;
+            list.moves[end] = m;
+            scores[end++] = quiet_score(m);
+          }
+          index = 0;
+          stage = STAGE_QUIETS;
+          break;
+
+        case STAGE_QUIETS:
+          if (skip_quiets) {
+            stage = STAGE_BAD_NOISY;
+            break;
+          }
+          if (index < end) {
+            int best = index;
+            for (int i = index + 1; i < end; ++i)
+              if (scores[i] > scores[best]) best = i;
+            if (best != index) {
+              std::swap(list.moves[index], list.moves[best]);
+              std::swap(scores[index], scores[best]);
+            }
+            return list.moves[index++];
+          }
+          stage = STAGE_BAD_NOISY;
+          break;
+
+        case STAGE_PRELOADED:
+          while (index < end) {
+            int best = index;
+            for (int i = index + 1; i < end; ++i)
+              if (scores[i] > scores[best]) best = i;
+            if (best != index) {
+              std::swap(list.moves[index], list.moves[best]);
+              std::swap(scores[index], scores[best]);
+            }
+            const int s = scores[index];
+            const Move m = list.moves[index++];
+            if (lazy_see && s >= kGoodNoisyScore && s < kTTMoveScore &&
+                !see_ge(pos, m, -(s - kGoodNoisyScore) / see_div)) {
+              bad[bad_count++] = m.raw;
+              continue;
+            }
+            return m;
+          }
+          if (skip_quiets) {
+            stage = STAGE_BAD_NOISY;
+          } else {
+            for (int i = end; i < list.size; ++i) scores[i] = quiet_score(list.moves[i]);
+            end = list.size;
+            stage = STAGE_PRELOADED_QUIETS;
+          }
+          break;
+
+        case STAGE_PRELOADED_QUIETS:
+          if (skip_quiets) {
+            stage = STAGE_BAD_NOISY;
+            break;
+          }
+          if (index < end) {
+            int best = index;
+            for (int i = index + 1; i < end; ++i)
+              if (scores[i] > scores[best]) best = i;
+            if (best != index) {
+              std::swap(list.moves[index], list.moves[best]);
+              std::swap(scores[index], scores[best]);
+            }
+            return list.moves[index++];
+          }
+          stage = STAGE_BAD_NOISY;
+          break;
+
+        case STAGE_BAD_NOISY:
+          if (bad_index < bad_count) return Move{bad[bad_index++]};
+          stage = STAGE_DONE;
+          return Move{};
+
+        default:
+          return Move{};
+      }
+    }
+  }
+};
+
 }  // namespace
 
 namespace {
@@ -638,28 +848,48 @@ int Search::quiescence(Position& pos, SearchWorker& w, SearchStack* ss, int alph
   }
 
   MovePicker mp;
+  bool qs_generated = false;
+  bool qs_tt_pending = false;
   if (in_check) {
     generate_legal_evasions(pos, mp.list);
     ss->threats = threats_against(pos, pos.side_to_move());
+    if (mp.list.size == 0) return mated_in(ply);
+    NSCE_STAT_ADD(w, generated_moves, mp.list.size);
+    mp.prescore([&](Move m, int& s) {
+      if (m == tt_move)
+        s = kTTMoveScore;
+      else if (is_noisy(m))
+        s = kGoodNoisyScore + capture_score(w, pos, m);
+      else
+        return false;
+      return true;
+    });
+    qs_generated = true;
   } else {
-    generate_legal_noisy(pos, mp.list);
+    qs_tt_pending = tt_move && is_noisy(tt_move) && is_legal_move(pos, tt_move);
   }
-  if (in_check && mp.list.size == 0) return mated_in(ply);
-  NSCE_STAT_ADD(w, generated_moves, mp.list.size);
-  mp.prescore([&](Move m, int& s) {
-    if (m == tt_move)
-      s = kTTMoveScore;
-    else if (is_noisy(m))
-      s = kGoodNoisyScore + capture_score(w, pos, m);
-    else
-      return false;
-    return true;
-  });
   const auto score_quiet = [&](Move m) { return quiet_score(w, pos, ss, m); };
+  const auto next_qs_move = [&]() -> Move {
+    if (qs_tt_pending) {
+      qs_tt_pending = false;
+      return tt_move;
+    }
+    if (!qs_generated) {
+      qs_generated = true;
+      generate_legal_noisy(pos, mp.list);
+      NSCE_STAT_ADD(w, generated_moves, mp.list.size);
+      mp.prescore([&](Move m, int& s) {
+        if (m == tt_move) return false;
+        s = kGoodNoisyScore + capture_score(w, pos, m);
+        return true;
+      });
+    }
+    return mp.next(pos, false, !in_check, score_quiet);
+  };
 
   Move best_move{};
   int move_count = 0;
-  while (Move m = mp.next(pos, false, false, score_quiet)) {
+  while (Move m = next_qs_move()) {
     ++move_count;
     const bool capture = m.is_capture() || m.is_ep();
     if (best_score > -kMateBound) {
@@ -934,43 +1164,61 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
   }
 
   // Only the move loop and its history updates read the threat map, so nodes
-  // that return above never build it.
-  ss->threats = threats_against(pos, us);
-
-  MovePicker mp;
-  mp.see_div = std::max(1, tune_.see_order_div);
-  generate_legal(pos, mp.list);
-  if (root_node && !root_moves_.empty()) {
-    int kept = 0;
-    for (int i = 0; i < mp.list.size; ++i)
-      if (std::find(root_moves_.begin(), root_moves_.end(), mp.list.moves[i]) != root_moves_.end())
-        mp.list.moves[kept++] = mp.list.moves[i];
-    mp.list.size = kept;
-  }
-  NSCE_STAT_ADD(w, generated_moves, mp.list.size);
-  if (root_node) NSCE_STAT_ADD(w, root_moves, mp.list.size);
+  // that return above (or cut off on a noisy TT/capture move) never build it.
+  bool threats_ready = false;
+  const auto ensure_threats = [&]() {
+    if (!threats_ready) {
+      ss->threats = threats_against(pos, us);
+      threats_ready = true;
+    }
+  };
 
   const Move prev = (ss - 1)->current_move;
   const Move counter =
       (prev && (ss - 1)->moved_piece != NO_PIECE) ? w.countermove[(ss - 1)->moved_piece][prev.to()] : Move{};
   const Move killer0 = w.killers[ply][0];
   const Move killer1 = w.killers[ply][1];
-  mp.prescore([&](Move m, int& s) {
-    if (m == tt_move)
-      s = kTTMoveScore;
-    else if (is_noisy(m))
-      s = kGoodNoisyScore + capture_score(w, pos, m);
-    else if (m == killer0)
-      s = kKillerScore + 2;
-    else if (m == killer1)
-      s = kKillerScore + 1;
-    else if (m == counter)
-      s = kKillerScore;
+
+  const bool use_staged = !in_check && !(root_node && !root_moves_.empty());
+  const int see_div = std::max(1, tune_.see_order_div);
+  StagedMovePicker smp;
+  if (use_staged) {
+    smp.init_staged(tt_move, killer0, killer1, counter, see_div);
+  } else {
+    if (in_check && !(root_node && !root_moves_.empty()))
+      generate_legal_evasions(pos, smp.list);
     else
-      return false;
-    return true;
-  });
-  const auto score_quiet = [&](Move m) { return quiet_score(w, pos, ss, m); };
+      generate_legal(pos, smp.list);
+    if (root_node && !root_moves_.empty()) {
+      int kept = 0;
+      for (int i = 0; i < smp.list.size; ++i)
+        if (std::find(root_moves_.begin(), root_moves_.end(), smp.list.moves[i]) != root_moves_.end())
+          smp.list.moves[kept++] = smp.list.moves[i];
+      smp.list.size = kept;
+    }
+    NSCE_STAT_ADD(w, generated_moves, smp.list.size);
+    if (root_node) NSCE_STAT_ADD(w, root_moves, smp.list.size);
+    smp.init_preloaded(see_div, [&](Move m, int& s) {
+      if (m == tt_move)
+        s = kTTMoveScore;
+      else if (is_noisy(m))
+        s = kGoodNoisyScore + capture_score(w, pos, m);
+      else if (m == killer0)
+        s = kKillerScore + 2;
+      else if (m == killer1)
+        s = kKillerScore + 1;
+      else if (m == counter)
+        s = kKillerScore;
+      else
+        return false;
+      return true;
+    });
+  }
+  const auto score_capture = [&](Move m) { return capture_score(w, pos, m); };
+  const auto score_quiet = [&](Move m) {
+    ensure_threats();
+    return quiet_score(w, pos, ss, m);
+  };
 
   const int alpha_orig = alpha;
   int best_score = -VALUE_INFINITE;
@@ -980,12 +1228,13 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
   int quiet_count = 0;
   int capture_count = 0;
   int move_count = 0;
+  int staged_gen_count = 0;
   bool skip_quiets = false;
   const int lmp_limit = (tune_.lmp_base + depth * depth) / (2 - static_cast<int>(improving));
   const bool has_non_pawn = non_pawn_material(pos, us) > 0;
   const bool controller_on = controller_ && controller_->is_enabled();
 
-  while (Move m = mp.next(pos, use_see_, skip_quiets, score_quiet)) {
+  while (Move m = smp.next(pos, use_see_, skip_quiets, score_capture, score_quiet, ensure_threats, staged_gen_count)) {
     if (m == excluded) continue;
     const bool capture = m.is_capture() || m.is_ep();
     const bool quiet = !capture && !m.is_promotion();
@@ -1000,6 +1249,7 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     int cont_hist = 0;
     int hist = 0;
     if (quiet) {
+      ensure_threats();
       if ((ss - 1)->cont_hist) cont_hist += (*(ss - 1)->cont_hist)[moving][to];
       if ((ss - 2)->cont_hist) cont_hist += (*(ss - 2)->cont_hist)[moving][to];
       hist = cont_hist + 2 * main_hist(w, us, ss->threats.all, m);
