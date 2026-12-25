@@ -348,7 +348,7 @@ fn main() {
         vec![
             head,
             SavedFormat::id("l0f")
-                .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.75, 0.75)).collect())
+                .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.72, 0.72)).collect())
                 .round()
                 .quantise::<i8>(127),
             // Stored as raw f32 so pack_nsceper2.py can per-rank balance & quantise to i8.
@@ -443,7 +443,7 @@ fn main() {
                 let l0v = builder.new_weights(
                     "l0v",
                     Shape::new(ft, rank),
-                    InitSettings::Normal { mean: 0.0, stdev: (1.0 / rank as f32).sqrt() },
+                    InitSettings::Normal { mean: 0.0, stdev: 0.08 },
                 );
                 let l0b = builder.new_weights(
                     "l0b",
@@ -643,17 +643,20 @@ fn main() {
 
     // Keep merged FT weights inside the quantised range ([-0.99, 0.99] for i8).
     if is_v4 {
+        let u_clip = env_f32("NSCE_V4_U_CLIP", 0.14);
+        let v_clip = env_f32("NSCE_V4_V_CLIP", 0.16);
+        let uv_decay = env_f32("NSCE_V4_UV_DECAY", 0.02);
         trainer.optimiser.set_params_for_weight(
             "l0f",
-            AdamWParams { max_weight: 0.75, min_weight: -0.75, ..Default::default() },
+            AdamWParams { max_weight: 0.72, min_weight: -0.72, ..Default::default() },
         );
         trainer.optimiser.set_params_for_weight(
             "l0u",
-            AdamWParams { decay: l0w_decay, max_weight: 0.50, min_weight: -0.50, ..Default::default() },
+            AdamWParams { decay: uv_decay, max_weight: u_clip, min_weight: -u_clip, ..Default::default() },
         );
         trainer.optimiser.set_params_for_weight(
             "l0v",
-            AdamWParams { decay: l0w_decay, max_weight: 0.50, min_weight: -0.50, ..Default::default() },
+            AdamWParams { decay: uv_decay, max_weight: v_clip, min_weight: -v_clip, ..Default::default() },
         );
         trainer.optimiser.set_params_for_weight(
             "psqtf",
