@@ -782,36 +782,57 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   if (!in.read(h, sizeof(h)) || !in.read(layout.data(), 32)) return false;
   const int version = h[0], arch = h[1], ft = h[2], in_buckets = h[3], out_buckets = h[4];
   const int l2 = h[5], l3 = h[6], qa = h[7], qb = h[8], scale = h[9], shift = h[10];
-  if ((version != 1 && version != 2 && version != 3) || (arch != 0 && arch != 1 && arch != 2)) return false;
+  if ((version < 1 || version > 4) || (arch < 0 || arch > 3)) return false;
   if (version == 3 && arch != 2) return false;
-  if (version != 3 && arch == 2) return false;
+  if (version == 4 && arch != 3) return false;
+  if (version < 3 && arch >= 2) return false;
   if (ft < 64 || ft > NnueNet::kPer2MaxFt || ft % 64 != 0) return false;
   if (in_buckets < 1 || in_buckets > NnueNet::kPer2MaxInBuckets) return false;
   if (out_buckets != 1 && out_buckets != NnueNet::kPer1Buckets) return false;
-  if (version == 3 && out_buckets != NnueNet::kPer1Buckets) return false;
+  if ((version == 3 || version == 4) && out_buckets != NnueNet::kPer1Buckets) return false;
   if (qa <= 0 || qb <= 0 || scale <= 0) return false;
   int max_bucket = 0;
   for (const uint8_t b : layout) max_bucket = std::max<int>(max_bucket, b);
   if (max_bucket + 1 != in_buckets) return false;
   const bool is_v3 = version == 3;
-  const bool i8_w0 = version == 2 || is_v3;
-  const bool layered = arch == 1 || arch == 2;
-  const int l2_in = is_v3 ? NnueNet::kPer2L2V3In : kL2;
+  const bool is_v4 = version == 4;
+  const bool has_v3_head = is_v3 || is_v4;
+  const bool i8_w0 = version >= 2;
+  const bool layered = arch >= 1;
+  const int l2_in = has_v3_head ? NnueNet::kPer2L2V3In : kL2;
   if (layered) {
     // v1: qa=255, shift=9 -> ((a << 6) * b + 2^14) >> 15 <= 127.
-    // v2/v3: qa=127, shift=7 -> ((a << 8) * b + 2^14) >> 15 <= 126.
+    // v2/v3/v4: qa=127, shift=7 -> ((a << 8) * b + 2^14) >> 15 <= 126.
     if (l2 != kL2 || l3 != kL3) return false;
     if (i8_w0 ? (qa != 127 || shift != 7) : (qa != 255 || shift != 9)) return false;
   } else if (l2 != 0 || l3 != 0 || shift != 0 || qa > (i8_w0 ? 127 : 32767)) {
     return false;
   }
 
+  int32_t v4_rank = 0;
+  int32_t v4_uv_mul = 0;
+  int32_t v4_reserved = 0;
+  if (is_v4) {
+    int32_t sub[3]{};
+    if (!in.read(sub, sizeof(sub))) return false;
+    v4_rank = sub[0];
+    v4_uv_mul = sub[1];
+    v4_reserved = sub[2];
+    if (v4_rank < 1 || v4_rank > 128 || v4_reserved != 0) return false;
+  }
+
   const uint64_t ftu = static_cast<uint64_t>(ft);
   const uint64_t obu = static_cast<uint64_t>(out_buckets);
-  const uint64_t w0_blocks = (is_v3 && in_buckets > 1) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets);
-  const uint64_t w0_bytes = w0_blocks * NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2);
-  const uint64_t psqt_bytes = is_v3 ? w0_blocks * NnueNet::kFeatures * NnueNet::kPer1Buckets * 2 : 0;
-  uint64_t expected_body = sizeof(h) + 32 + w0_bytes + ftu * 2 + psqt_bytes;
+  const uint64_t w0_bytes =
+      is_v4 ? (static_cast<uint64_t>(NnueNet::kFeatures) * ftu +
+               static_cast<uint64_t>(in_buckets) * NnueNet::kFeatures * static_cast<uint64_t>(v4_rank) +
+               ftu * static_cast<uint64_t>(v4_rank))
+            : (((is_v3 && in_buckets > 1) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets)) *
+               NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2));
+  const uint64_t psqt_blocks =
+      (has_v3_head && (is_v4 || in_buckets > 1)) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets);
+  const uint64_t psqt_bytes = has_v3_head ? psqt_blocks * NnueNet::kFeatures * NnueNet::kPer1Buckets * 2 : 0;
+  uint64_t expected_body = sizeof(h) + 32 + (is_v4 ? 12ULL : 0ULL) + w0_bytes + ftu * 2 + psqt_bytes;
   expected_body += layered
                        ? obu * kL2 * ftu + obu * kL2 * 4 + obu * kL3 * static_cast<uint64_t>(l2_in) * 4 +
                              obu * kL3 * 4 + obu * kL3 * 4 + obu * 4
@@ -822,8 +843,8 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   next.per1 = true;
   next.per2 = true;
   next.per2_layered = layered;
-  next.per2_v3 = is_v3;
-  next.per2_has_psqt = is_v3;
+  next.per2_v3 = has_v3_head;
+  next.per2_has_psqt = has_v3_head;
   next.per2_i8 = i8_w0;
   next.per1_ft = ft;
   next.per1_qa = qa;
@@ -835,7 +856,33 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   next.per2_layout = layout;
   next.per2_bucket = per2_expand_layout(layout);
   const std::size_t w0_count = static_cast<std::size_t>(in_buckets) * NnueNet::kFeatures * ft;
-  if (is_v3 && in_buckets > 1) {
+  if (is_v4) {
+    const std::size_t base_count = static_cast<std::size_t>(NnueNet::kFeatures) * ft;
+    const std::size_t u_count = static_cast<std::size_t>(in_buckets) * NnueNet::kFeatures * static_cast<std::size_t>(v4_rank);
+    const std::size_t v_count = static_cast<std::size_t>(ft) * static_cast<std::size_t>(v4_rank);
+    std::vector<int8_t> w0_base;
+    std::vector<int8_t> w0_u;
+    std::vector<int8_t> w0_v;
+    if (!in.read_vec(w0_base, base_count) || !in.read_vec(w0_u, u_count) || !in.read_vec(w0_v, v_count)) return false;
+    next.per2_w0_i8.resize(w0_count);
+    for (int b = 0; b < in_buckets; ++b) {
+      for (int f = 0; f < NnueNet::kFeatures; ++f) {
+        const int8_t* u_row =
+            w0_u.data() + (static_cast<std::size_t>(b) * NnueNet::kFeatures + static_cast<std::size_t>(f)) * v4_rank;
+        const int8_t* base_row = w0_base.data() + static_cast<std::size_t>(f) * ft;
+        int8_t* dst_row = next.per2_w0_i8.data() +
+                          (static_cast<std::size_t>(b) * NnueNet::kFeatures + static_cast<std::size_t>(f)) * ft;
+        for (int h_i = 0; h_i < ft; ++h_i) {
+          const int8_t* v_row = w0_v.data() + static_cast<std::size_t>(h_i) * v4_rank;
+          int32_t dot = 0;
+          for (int r = 0; r < v4_rank; ++r) dot += static_cast<int32_t>(u_row[r]) * static_cast<int32_t>(v_row[r]);
+          const int64_t prod = static_cast<int64_t>(dot) * static_cast<int64_t>(v4_uv_mul);
+          const int delta = static_cast<int>((prod + (prod >= 0 ? (1LL << 19) : -(1LL << 19))) / (1LL << 20));
+          dst_row[h_i] = static_cast<int8_t>(std::clamp(static_cast<int>(base_row[h_i]) + delta, -127, 127));
+        }
+      }
+    }
+  } else if (is_v3 && in_buckets > 1) {
     const std::size_t base_count = static_cast<std::size_t>(NnueNet::kFeatures) * ft;
     std::vector<int8_t> w0_base;
     std::vector<int8_t> w0_delta;
@@ -854,10 +901,10 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
     if (!in.read_vec(next.per2_w0, w0_count)) return false;
   }
   if (!in.read(next.per1_b0.data(), static_cast<std::size_t>(ft) * 2)) return false;
-  if (is_v3) {
+  if (has_v3_head) {
     const std::size_t psqt_base_count = static_cast<std::size_t>(NnueNet::kFeatures) * NnueNet::kPer1Buckets;
     const std::size_t psqt_count = static_cast<std::size_t>(in_buckets) * psqt_base_count;
-    if (in_buckets > 1) {
+    if (is_v4 || in_buckets > 1) {
       std::vector<int16_t> psqt_base;
       std::vector<int16_t> psqt_delta;
       if (!in.read_vec(psqt_base, psqt_base_count) || !in.read_vec(psqt_delta, psqt_count)) return false;

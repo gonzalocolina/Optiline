@@ -231,8 +231,10 @@ fn latest_checkpoint(dir: &Path) -> Option<(usize, PathBuf)> {
     best
 }
 
-fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32]) -> Vec<u8> {
-    let magic: &[u8] = if arch == 2 {
+fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32], rank: usize) -> Vec<u8> {
+    let magic: &[u8] = if arch == 3 {
+        b"NSCEQB04"
+    } else if arch == 2 {
         b"NSCEQB03"
     } else if w0_bits == 8 {
         b"NSCEQB02"
@@ -244,6 +246,9 @@ fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usi
         h.extend_from_slice(&v.to_le_bytes());
     }
     h.extend(layout.iter().map(|&b| b as u8));
+    if arch == 3 {
+        h.extend_from_slice(&(rank as i32).to_le_bytes());
+    }
     h
 }
 
@@ -256,13 +261,21 @@ fn main() {
         "simple" => 0,
         "layered" => 1,
         "layered_v3" => 2,
+        "layered_v4" => 3,
         other => {
-            eprintln!("NSCE_ARCH={other}: use layered, layered_v3 or simple");
+            eprintln!("NSCE_ARCH={other}: use layered, layered_v3, layered_v4 or simple");
             std::process::exit(1);
         }
     };
-    let layered = arch_id == 1 || arch_id == 2;
+    let layered = arch_id == 1 || arch_id == 2 || arch_id == 3;
     let is_v3 = arch_id == 2;
+    let is_v4 = arch_id == 3;
+    let rank = env_usize("NSCE_RANK", 32);
+    if is_v4 && (rank == 0 || rank > 128) {
+        eprintln!("NSCE_RANK={rank}: layered_v4 requires 1..=128");
+        std::process::exit(1);
+    }
+    let loss_power = env_f32("NSCE_LOSS_POWER", 2.0);
     let ft = env_usize("NSCE_FT", 1536);
     if ft == 0 || ft % 64 != 0 || ft > 2048 {
         eprintln!("NSCE_FT={ft}: the engine needs a multiple of 64 up to 2048");
@@ -330,8 +343,28 @@ fn main() {
     } else {
         SavedFormat::id("l0w").round().quantise::<i16>(255)
     };
-    let head = SavedFormat::custom(header(w0_bits, arch_id, ft, in_buckets, &bucket_layout));
-    let save_format = if is_v3 {
+    let head = SavedFormat::custom(header(w0_bits, arch_id, ft, in_buckets, &bucket_layout, rank));
+    let save_format = if is_v4 {
+        vec![
+            head,
+            SavedFormat::id("l0f")
+                .transform(|_, w| w.into_iter().map(|a| a.clamp(-0.75, 0.75)).collect())
+                .round()
+                .quantise::<i8>(127),
+            // Stored as raw f32 so pack_nsceper2.py can per-rank balance & quantise to i8.
+            SavedFormat::id("l0u"),
+            SavedFormat::id("l0v").transpose(),
+            SavedFormat::id("l0b").round().quantise::<i16>(qa),
+            SavedFormat::id("psqtf").round().quantise::<i16>(PSQT_SCALE),
+            SavedFormat::id("psqt").round().quantise::<i16>(PSQT_SCALE),
+            SavedFormat::id("l1w").transpose().round().quantise::<i8>(64),
+            SavedFormat::id("l1b"),
+            SavedFormat::id("l2w").transpose(),
+            SavedFormat::id("l2b"),
+            SavedFormat::id("l3w").transpose(),
+            SavedFormat::id("l3b"),
+        ]
+    } else if is_v3 {
         let mut fmt = vec![head];
         if use_factoriser {
             fmt.push(
@@ -400,6 +433,78 @@ fn main() {
         .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         .save_format(&save_format)
         .build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
+            if is_v4 {
+                let l0f = builder.new_weights(
+                    "l0f",
+                    Shape::new(ft, 768),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() },
+                );
+                let l0u = builder.new_weights("l0u", Shape::new(rank, 768 * in_buckets), InitSettings::Zeroed);
+                let l0v = builder.new_weights(
+                    "l0v",
+                    Shape::new(ft, rank),
+                    InitSettings::Normal { mean: 0.0, stdev: (1.0 / rank as f32).sqrt() },
+                );
+                let l0b = builder.new_weights(
+                    "l0b",
+                    Shape::new(ft, 1),
+                    InitSettings::Normal { mean: l0_bias_init, stdev: 0.02 },
+                );
+                let l0f_rep = l0f.repeat(in_buckets);
+                let ft_pass = |input| l0f_rep.matmul(input) + l0v.matmul(l0u.matmul(input)) + l0b;
+                let stm_acc = ft_pass(stm_inputs);
+                let ntm_acc = ft_pass(ntm_inputs);
+                let stm = stm_acc.slice_rows(0, ft / 2).crelu() * stm_acc.slice_rows(ft / 2, ft).crelu();
+                let ntm = ntm_acc.slice_rows(0, ft / 2).crelu() * ntm_acc.slice_rows(ft / 2, ft).crelu();
+                let l0_out = stm.concat(ntm);
+
+                let psqtf = builder.new_weights("psqtf", Shape::new(OUTPUT_BUCKETS, 768), InitSettings::Zeroed);
+                let psqt = builder.new_weights("psqt", Shape::new(OUTPUT_BUCKETS, 768 * in_buckets), InitSettings::Zeroed)
+                    + psqtf.repeat(in_buckets);
+                let psqt_out = (psqt.matmul(stm_inputs) - psqt.matmul(ntm_inputs)).select(output_buckets);
+
+                let l1 = Affine {
+                    weights: builder.new_weights(
+                        "l1w",
+                        (OUTPUT_BUCKETS * L2, ft),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                    ),
+                    bias: builder.new_weights(
+                        "l1b",
+                        (OUTPUT_BUCKETS * L2, 1),
+                        InitSettings::Normal { mean: l1_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l2 = Affine {
+                    weights: builder.new_weights(
+                        "l2w",
+                        (OUTPUT_BUCKETS * L3, L2_V3_IN),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2_V3_IN as f32).sqrt() / l2_std_div },
+                    ),
+                    bias: builder.new_weights(
+                        "l2b",
+                        (OUTPUT_BUCKETS * L3, 1),
+                        InitSettings::Normal { mean: l2_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
+                let l1_out = l1.forward(l0_out).select(output_buckets);
+                let core = l1_out.slice_rows(0, 15);
+                let skip = l1_out.slice_rows(15, 16);
+                let h1 = core.screlu().concat(core.crelu());
+                let h2 = l2.forward(h1).select(output_buckets).screlu();
+                let out = l3.forward(h2).select(output_buckets) + skip + psqt_out;
+                let mut loss = if (loss_power - 2.0).abs() < 1e-4 {
+                    out.sigmoid().squared_error(targets)
+                } else {
+                    out.sigmoid().power_error(targets, loss_power)
+                };
+                if sparsity_loss > 0.0 {
+                    let l0_norm = l0_out.reduce_sum_rows() / (ft as f32);
+                    loss = loss + sparsity_loss * l0_norm;
+                }
+                return (out, loss);
+            }
             let mut l0 = if layered {
                 // Same anti-collapse init proven in bullet_nsce_hl_binpack.rs (commit 6287e9b):
                 // small FT bias lift + shrunk hidden weights + positive hidden biases keep
@@ -537,7 +642,28 @@ fn main() {
         });
 
     // Keep merged FT weights inside the quantised range ([-0.99, 0.99] for i8).
-    if w0_bits == 8 && use_factoriser {
+    if is_v4 {
+        trainer.optimiser.set_params_for_weight(
+            "l0f",
+            AdamWParams { max_weight: 0.75, min_weight: -0.75, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "l0u",
+            AdamWParams { decay: l0w_decay, max_weight: 0.50, min_weight: -0.50, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "l0v",
+            AdamWParams { decay: l0w_decay, max_weight: 0.50, min_weight: -0.50, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "psqtf",
+            AdamWParams { max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "psqt",
+            AdamWParams { decay: l0w_decay, max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+        );
+    } else if w0_bits == 8 && use_factoriser {
         trainer.optimiser.set_params_for_weight(
             "l0f",
             AdamWParams { max_weight: 0.75, min_weight: -0.75, ..Default::default() },
@@ -601,7 +727,7 @@ fn main() {
         format!(" init={init_ckpt}")
     };
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr}->{final_lr:.6} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} sp={sparsity_loss:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} rank={rank} pow={loss_power:.2} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr}->{final_lr:.6} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} sp={sparsity_loss:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 

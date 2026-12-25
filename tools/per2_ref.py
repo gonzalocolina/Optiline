@@ -31,7 +31,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-from pack_nsceper2 import FEATURES, L2, L2_V3_IN, L3, PSQT_SCALE, read_shape  # noqa: E402
+from pack_nsceper2 import FEATURES, L2, L2_V3_IN, L3, PSQT_SCALE, read_shape, reconstruct_v4_w0  # noqa: E402
 
 PIECES = "PNBRQKpnbrqk"
 FOLD = (0, 1, 2, 3, 3, 2, 1, 0)
@@ -89,14 +89,18 @@ class Per2Net:
         self.shape = read_shape(data)
         s = self.shape
         self.qa, self.qb, self.scale, self.shift = s.qa, 64, 400, s.pair_shift
-        off = 84
+        off = s.header_size
         blocks = {}
         for name, n in s.blocks():
             blocks[name] = data[off : off + n]
             off += n
         ft, ob = s.ft, s.out_buckets
         w0_dtype = "i1" if s.w0_bits == 8 else "<i2"
-        if s.arch == 2 and s.in_buckets > 1:
+        if s.arch == 3:
+            self.w0 = reconstruct_v4_w0(
+                blocks["w0_base"], blocks["w0_u"], blocks["w0_v"], s.in_buckets, ft, s.rank, s.uv_mul
+            )
+        elif s.arch == 2 and s.in_buckets > 1:
             base = np.frombuffer(blocks["w0_base"], "i1").reshape(FEATURES, ft).astype(np.int64)
             delta = np.frombuffer(blocks["w0_delta"], "i1").reshape(s.in_buckets, FEATURES, ft).astype(np.int64)
             self.w0 = np.clip(base[None, :, :] + delta, -127, 127).reshape(s.in_buckets * FEATURES, ft)
@@ -104,8 +108,8 @@ class Per2Net:
             self.w0 = np.frombuffer(blocks["w0"], w0_dtype).reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
         self.b0 = np.frombuffer(blocks["b0"], "<i2").astype(np.int64)
         self.psqt = None
-        if s.arch == 2:
-            if s.in_buckets > 1:
+        if s.arch in (2, 3):
+            if s.arch == 3 or s.in_buckets > 1:
                 pb = np.frombuffer(blocks["psqt_base"], "<i2").reshape(FEATURES, ob).astype(np.int64)
                 pd = np.frombuffer(blocks["psqt_delta"], "<i2").reshape(s.in_buckets, FEATURES, ob).astype(np.int64)
                 self.psqt = np.clip(pb[None, :, :] + pd, -32768, 32767).reshape(s.in_buckets * FEATURES, ob)
@@ -115,7 +119,7 @@ class Per2Net:
             self.w1 = np.frombuffer(blocks["w1"], "<i2").reshape(ob, 2 * ft).astype(np.int64)
             self.b1 = np.frombuffer(blocks["b1"], "<i4").astype(np.int64)
         else:
-            l2_in = L2_V3_IN if s.arch == 2 else L2
+            l2_in = L2_V3_IN if s.arch in (2, 3) else L2
             self.l1w = np.frombuffer(blocks["l1w"], "i1").reshape(ob, L2, ft).astype(np.int64)
             self.l1b = np.frombuffer(blocks["l1b"], "<f4").reshape(ob, L2)
             # [bucket][output][input] -> [bucket][input][output], the engine's loop order
@@ -152,7 +156,7 @@ class Per2Net:
             ]
         )
         l1 = (self.l1w[b] * act).sum(1)  # exact int64
-        if self.shape.arch == 2:
+        if self.shape.arch in (2, 3):
             raw_l1 = l1.astype(f32) * self.dequant + self.l1b[b]
             core = np.clip(raw_l1[:15], f32(0), f32(1))
             h1 = np.concatenate([core * core, core])
@@ -188,7 +192,7 @@ class Per2Net:
             [np.clip(a[:half] / qa, 0.0, 1.0) * np.clip(a[half:] / qa, 0.0, 1.0) for a in (us, them)]
         )
         raw_l1 = (self.l1w[b] / qb) @ act + self.l1b[b].astype(np.float64)
-        if self.shape.arch == 2:
+        if self.shape.arch in (2, 3):
             core = np.clip(raw_l1[:15], 0.0, 1.0)
             h1 = np.concatenate([core * core, core])
             skip = float(raw_l1[15])
@@ -284,7 +288,7 @@ def main() -> int:
     summary = {
         "net": str(args.net),
         "engine": str(args.engine),
-        "arch": {0: "simple", 1: "layered", 2: "layered_v3"}[net.shape.arch],
+        "arch": {0: "simple", 1: "layered", 2: "layered_v3", 3: "layered_v4"}[net.shape.arch],
         "ft": net.shape.ft,
         "in_buckets": net.shape.in_buckets,
         "n": n_ok,

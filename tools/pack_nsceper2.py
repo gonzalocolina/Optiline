@@ -34,11 +34,14 @@ MAGIC = b"NSCEPER2"
 QB_MAGIC_V1 = b"NSCEQB01"
 QB_MAGIC_V2 = b"NSCEQB02"
 QB_MAGIC_V3 = b"NSCEQB03"
+QB_MAGIC_V4 = b"NSCEQB04"
 QB_MAGIC = QB_MAGIC_V1
 QB_HEADER = 8 + 4 * 4 + 32
+QB_HEADER_V4 = QB_HEADER + 4
 VERSION_V1 = 1
 VERSION_V2 = 2
 VERSION_V3 = 3
+VERSION_V4 = 4
 VERSION = VERSION_V2
 FEATURES = 768
 L2 = 16
@@ -54,7 +57,7 @@ PAIR_SHIFT_V1 = 9
 PAIR_SHIFT_V2 = 7
 PAIR_SHIFT = PAIR_SHIFT_V2
 MAX_FT = 2048
-ARCHS = {"simple": 0, "layered": 1, "layered_v3": 2}
+ARCHS = {"simple": 0, "layered": 1, "layered_v3": 2, "layered_v4": 3}
 
 # Must match layout() in train/bullet_nsce_kb_binpack.rs (a test checks it).
 # Rank-major, files a-d; files e-h are mirrored onto them.
@@ -76,6 +79,8 @@ class Shape:
     layout: tuple[int, ...]
     out_buckets: int = 8
     w0_bits: int = 8
+    rank: int = 0
+    uv_mul: int = 0
 
     @property
     def in_buckets(self) -> int:
@@ -83,27 +88,35 @@ class Shape:
 
     @property
     def version(self) -> int:
+        if self.arch == 3:
+            return VERSION_V4
         if self.arch == 2:
             return VERSION_V3
         return VERSION_V2 if self.w0_bits == 8 else VERSION_V1
 
     @property
     def qa(self) -> int:
-        return QA_V2 if (self.w0_bits == 8 or self.arch == 2) else QA_V1
+        return QA_V2 if (self.w0_bits == 8 or self.arch >= 2) else QA_V1
 
     @property
     def pair_shift(self) -> int:
         if self.arch == 0:
             return 0
-        return PAIR_SHIFT_V2 if (self.w0_bits == 8 or self.arch == 2) else PAIR_SHIFT_V1
+        return PAIR_SHIFT_V2 if (self.w0_bits == 8 or self.arch >= 2) else PAIR_SHIFT_V1
+
+    @property
+    def header_size(self) -> int:
+        return 84 + (12 if self.arch == 3 else 0)
 
     def check(self) -> None:
-        if self.arch not in (0, 1, 2):
-            raise ValueError(f"arch {self.arch}: 0 simple, 1 layered, or 2 layered_v3")
+        if self.arch not in (0, 1, 2, 3):
+            raise ValueError(f"arch {self.arch}: 0 simple, 1 layered, 2 layered_v3, or 3 layered_v4")
         if self.w0_bits not in (8, 16):
             raise ValueError(f"w0_bits {self.w0_bits}: 8 or 16")
-        if self.arch == 2 and self.w0_bits != 8:
-            raise ValueError("layered_v3 requires w0_bits=8")
+        if self.arch in (2, 3) and self.w0_bits != 8:
+            raise ValueError("layered_v3/v4 require w0_bits=8")
+        if self.arch == 3 and not (1 <= self.rank <= 128):
+            raise ValueError(f"layered_v4 rank {self.rank}: expected 1..128")
         if self.ft < 64 or self.ft > MAX_FT or self.ft % 64:
             raise ValueError(f"ft {self.ft}: a multiple of 64 up to {MAX_FT}")
         if len(self.layout) != 32 or min(self.layout) < 0:
@@ -112,13 +125,28 @@ class Shape:
             raise ValueError(f"layout {self.layout} skips a bucket")
         if self.out_buckets not in (1, 8):
             raise ValueError(f"out_buckets {self.out_buckets}: 1 or 8")
-        if self.arch == 2 and self.out_buckets != 8:
-            raise ValueError("layered_v3 requires out_buckets=8")
+        if self.arch in (2, 3) and self.out_buckets != 8:
+            raise ValueError("layered_v3/v4 require out_buckets=8")
 
     def blocks(self) -> list[tuple[str, int]]:
         """(name, bytes) after the header, in file order."""
         ob, ft = self.out_buckets, self.ft
         w0_elem = 1 if self.w0_bits == 8 else 2
+        if self.arch == 3:
+            return [
+                ("w0_base", FEATURES * ft),
+                ("w0_u", self.in_buckets * FEATURES * self.rank),
+                ("w0_v", ft * self.rank),
+                ("b0", ft * 2),
+                ("psqt_base", FEATURES * ob * 2),
+                ("psqt_delta", self.in_buckets * FEATURES * ob * 2),
+                ("l1w", ob * L2 * ft),
+                ("l1b", ob * L2 * 4),
+                ("l2w", ob * L3 * L2_V3_IN * 4),
+                ("l2b", ob * L3 * 4),
+                ("l3w", ob * L3 * 4),
+                ("l3b", ob * 4),
+            ]
         if self.arch == 2:
             out: list[tuple[str, int]] = []
             if self.in_buckets > 1:
@@ -153,9 +181,12 @@ class Shape:
         ]
 
     def header(self) -> bytes:
-        l2, l3, shift = (L2, L3, self.pair_shift) if self.arch in (1, 2) else (0, 0, 0)
+        l2, l3, shift = (L2, L3, self.pair_shift) if self.arch in (1, 2, 3) else (0, 0, 0)
         fields = (self.version, self.arch, self.ft, self.in_buckets, self.out_buckets, l2, l3, self.qa, QB, SCALE, shift)
-        return MAGIC + struct.pack("<11i", *fields) + bytes(self.layout)
+        hdr = MAGIC + struct.pack("<11i", *fields) + bytes(self.layout)
+        if self.arch == 3:
+            hdr += struct.pack("<3i", self.rank, self.uv_mul, 0)
+        return hdr
 
     def file_size(self) -> int:
         return len(self.header()) + sum(n for _, n in self.blocks())
@@ -180,23 +211,51 @@ def read_shape(data: bytes) -> Shape:
     if data[:8] != MAGIC:
         raise ValueError("not an NSCEPER2 file")
     version, arch, ft, in_b, ob, _l2, _l3, qa, qb, scale, shift = struct.unpack_from("<11i", data, 8)
+    rank = 0
+    uv_mul = 0
     if version == VERSION_V1:
         w0_bits, exp_qa, exp_shift = 16, QA_V1, PAIR_SHIFT_V1
     elif version == VERSION_V2:
         w0_bits, exp_qa, exp_shift = 8, QA_V2, PAIR_SHIFT_V2
     elif version == VERSION_V3:
         w0_bits, exp_qa, exp_shift = 8, QA_V2, PAIR_SHIFT_V2
+    elif version == VERSION_V4:
+        w0_bits, exp_qa, exp_shift = 8, QA_V2, PAIR_SHIFT_V2
+        rank, uv_mul, reserved = struct.unpack_from("<3i", data, 84)
+        if reserved != 0:
+            raise ValueError(f"unsupported v4 reserved={reserved}")
     else:
         raise ValueError(f"unsupported header version={version}")
     if (qa, qb, scale) != (exp_qa, QB, SCALE):
         raise ValueError(f"unsupported header version={version} qa={qa} qb={qb} scale={scale}")
-    shape = Shape(arch, ft, tuple(data[52:84]), ob, w0_bits=w0_bits)
+    shape = Shape(arch, ft, tuple(data[52:84]), ob, w0_bits=w0_bits, rank=rank, uv_mul=uv_mul)
     shape.check()
     if shape.in_buckets != in_b:
         raise ValueError(f"header says {in_b} input buckets, layout names {shape.in_buckets}")
-    if arch in (1, 2) and shift != exp_shift:
+    if arch in (1, 2, 3) and shift != exp_shift:
         raise ValueError(f"pair shift {shift}")
     return shape
+
+
+def expand_layout(layout: tuple[int, ...]) -> tuple[int, ...]:
+    fold = (0, 1, 2, 3, 3, 2, 1, 0)
+    return tuple(layout[(sq // 8) * 4 + fold[sq % 8]] for sq in range(64))
+
+
+def reconstruct_v4_w0(
+    w0_base: bytes, w0_u: bytes, w0_v: bytes, in_buckets: int, ft: int, rank: int, uv_mul: int
+):
+    """Exact bit-identical match to nnue_per2.cpp v4 low-rank reconstruction."""
+    import numpy as np
+
+    base = np.frombuffer(w0_base, "i1").reshape(FEATURES, ft).astype(np.int64)
+    u = np.frombuffer(w0_u, "i1").reshape(in_buckets * FEATURES, rank).astype(np.int64)
+    v = np.frombuffer(w0_v, "i1").reshape(ft, rank).astype(np.int64)
+    dots = u @ v.T  # exact int64 [in_buckets * 768, ft]
+    prod = dots * np.int64(uv_mul)
+    adj = np.where(prod >= 0, prod + (1 << 19), prod - (1 << 19))
+    delta = np.where(adj >= 0, adj >> 20, -((-adj) >> 20)).reshape(in_buckets, FEATURES, ft)
+    return np.clip(base[None, :, :] + delta, -127, 127).reshape(in_buckets * FEATURES, ft)
 
 
 def split_blocks(shape: Shape, data: bytes, offset: int) -> dict[str, bytes]:
@@ -211,12 +270,80 @@ def split_blocks(shape: Shape, data: bytes, offset: int) -> dict[str, bytes]:
 
 def pack_from_quantised(data: bytes) -> tuple[Shape, dict[str, bytes]]:
     """Shape and blocks of a quantised.bin written by bullet_nsce_kb_binpack.rs."""
+    if data[:8] == QB_MAGIC_V4:
+        import numpy as np
+
+        arch, ft, in_b, ob = struct.unpack_from("<4i", data, 8)
+        layout = tuple(data[24:56])
+        (rank,) = struct.unpack_from("<i", data, 56)
+        raw_blocks = [
+            ("w0_base", FEATURES * ft),
+            ("l0u_f32", in_b * FEATURES * rank * 4),
+            ("l0v_f32", ft * rank * 4),
+            ("b0", ft * 2),
+            ("psqt_base", FEATURES * ob * 2),
+            ("psqt_delta", in_b * FEATURES * ob * 2),
+            ("l1w", ob * L2 * ft),
+            ("l1b", ob * L2 * 4),
+            ("l2w", ob * L3 * L2_V3_IN * 4),
+            ("l2b", ob * L3 * 4),
+            ("l3w", ob * L3 * 4),
+            ("l3b", ob * 4),
+        ]
+        off = QB_HEADER_V4
+        raw: dict[str, bytes] = {}
+        for name, n in raw_blocks:
+            raw[name] = data[off : off + n]
+            if len(raw[name]) != n:
+                raise ValueError(f"{name} is truncated: {len(raw[name])} of {n} bytes")
+            off += n
+        tail = data[off:]
+        if len(tail) >= 64 or len(data) % 64 or tail != (b"bullet" * 11)[: len(tail)]:
+            raise ValueError(f"{len(tail)} unexpected trailing bytes in NSCEQB04")
+
+        u = np.frombuffer(raw["l0u_f32"], "<f4").reshape(in_b, FEATURES, rank).astype(np.float64).copy()
+        v = np.frombuffer(raw["l0v_f32"], "<f4").reshape(ft, rank).astype(np.float64).copy()
+        exp_layout = expand_layout(layout)
+        for b in range(in_b):
+            for feat in DEAD_W0_FEATURES:
+                u[b, feat, :] = 0.0
+            for sq in range(64):
+                if exp_layout[sq] != b:
+                    u[b, 5 * 64 + sq, :] = 0.0
+        u_flat = u.reshape(-1, rank)
+        for r in range(rank):
+            mu = float(np.max(np.abs(u_flat[:, r])))
+            mv = float(np.max(np.abs(v[:, r])))
+            if mu > 1e-12 and mv > 1e-12:
+                s = (mv / mu) ** 0.5
+                u_flat[:, r] *= s
+                v[:, r] /= s
+        u_max = float(np.max(np.abs(u_flat)))
+        v_max = float(np.max(np.abs(v)))
+        if u_max <= 1e-12 or v_max <= 1e-12:
+            u_q = np.zeros_like(u_flat, dtype=np.int8)
+            v_q = np.zeros_like(v, dtype=np.int8)
+            uv_mul = 0
+        else:
+            u_scale = u_max / 127.0
+            v_scale = v_max / 127.0
+            u_q = np.clip(np.rint(u_flat / u_scale), -127, 127).astype(np.int8)
+            v_q = np.clip(np.rint(v / v_scale), -127, 127).astype(np.int8)
+            uv_mul = int(round(u_scale * v_scale * 127.0 * (1 << 20)))
+        shape = Shape(arch, ft, layout, ob, w0_bits=8, rank=rank, uv_mul=uv_mul)
+        shape.check()
+        if shape.in_buckets != in_b:
+            raise ValueError(f"header says {in_b} input buckets, layout names {shape.in_buckets}")
+        blobs = {k: v_b for k, v_b in raw.items() if k not in ("l0u_f32", "l0v_f32")}
+        blobs["w0_u"] = np.ascontiguousarray(u_q).tobytes()
+        blobs["w0_v"] = np.ascontiguousarray(v_q).tobytes()
+        return shape, blobs
     if data[:8] == QB_MAGIC_V1:
         w0_bits = 16
     elif data[:8] in (QB_MAGIC_V2, QB_MAGIC_V3):
         w0_bits = 8
     else:
-        raise ValueError("quantised.bin lacks NSCEQB01/NSCEQB02/NSCEQB03 header: not from bullet_nsce_kb_binpack.rs")
+        raise ValueError("quantised.bin lacks NSCEQB01/02/03/04 header: not from bullet_nsce_kb_binpack.rs")
     arch, ft, in_b, ob = struct.unpack_from("<4i", data, 8)
     shape = Shape(arch, ft, tuple(data[24:56]), ob, w0_bits=w0_bits)
     shape.check()
@@ -238,6 +365,21 @@ def random_blobs(shape: Shape, seed: int, b0_mean: float = 40.0) -> dict[str, by
 
     rng = np.random.default_rng(seed)
     ft, ob = shape.ft, shape.out_buckets
+    if shape.arch == 3:
+        return {
+            "w0_base": np.clip(rng.normal(0, 10, FEATURES * ft), -80, 80).astype("i1").tobytes(),
+            "w0_u": np.clip(rng.normal(0, 30, shape.in_buckets * FEATURES * shape.rank), -127, 127).astype("i1").tobytes(),
+            "w0_v": np.clip(rng.normal(0, 30, ft * shape.rank), -127, 127).astype("i1").tobytes(),
+            "b0": np.clip(rng.normal(b0_mean * 0.5, 30, ft), -252, 252).astype("<i2").tobytes(),
+            "psqt_base": np.clip(rng.normal(0, 40, FEATURES * ob), -512, 512).astype("<i2").tobytes(),
+            "psqt_delta": np.clip(rng.normal(0, 10, shape.in_buckets * FEATURES * ob), -256, 256).astype("<i2").tobytes(),
+            "l1w": np.clip(rng.normal(0, 12, ob * L2 * ft), -127, 127).astype("i1").tobytes(),
+            "l1b": rng.normal(0.2, 0.3, ob * L2).astype("<f4").tobytes(),
+            "l2w": rng.normal(0, 0.3, ob * L3 * L2_V3_IN).astype("<f4").tobytes(),
+            "l2b": rng.normal(0.1, 0.2, ob * L3).astype("<f4").tobytes(),
+            "l3w": rng.normal(0, 0.5, ob * L3).astype("<f4").tobytes(),
+            "l3b": rng.normal(0, 0.1, ob).astype("<f4").tobytes(),
+        }
     if shape.arch == 2:
         blobs: dict[str, bytes] = {}
         if shape.in_buckets > 1:
@@ -285,14 +427,18 @@ def permute_layered_blobs(
     """Reorder pairwise FT pairs (p, p + ft/2) so frequently active neurons
     cluster into the same 4-input chunks for the sparse L1 kernel. Exact
     identity: integer L1 dot-product summation is commutative."""
-    if shape.arch not in (1, 2):
+    if shape.arch not in (1, 2, 3):
         return blobs
     import numpy as np
     import per2_ref
 
     ft, half, ob = shape.ft, shape.ft // 2, shape.out_buckets
     w0_dtype = "i1" if shape.w0_bits == 8 else "<i2"
-    if shape.arch == 2 and shape.in_buckets > 1:
+    if shape.arch == 3:
+        w0_base = np.frombuffer(blobs["w0_base"], "i1").reshape(FEATURES, ft)
+        w0_v = np.frombuffer(blobs["w0_v"], "i1").reshape(ft, shape.rank)
+        w0 = reconstruct_v4_w0(blobs["w0_base"], blobs["w0_u"], blobs["w0_v"], shape.in_buckets, ft, shape.rank, shape.uv_mul)
+    elif shape.arch == 2 and shape.in_buckets > 1:
         w0_base = np.frombuffer(blobs["w0_base"], "i1").reshape(FEATURES, ft)
         w0_delta = np.frombuffer(blobs["w0_delta"], "i1").reshape(shape.in_buckets, FEATURES, ft)
         w0 = np.clip(w0_base.astype(np.int32)[None, :, :] + w0_delta.astype(np.int32), -127, 127).reshape(
@@ -366,7 +512,10 @@ def permute_layered_blobs(
 
     full_perm = np.concatenate([perm_arr, perm_arr + half])
     out = dict(blobs)
-    if shape.arch == 2 and shape.in_buckets > 1:
+    if shape.arch == 3:
+        out["w0_base"] = np.ascontiguousarray(w0_base[:, full_perm]).tobytes()
+        out["w0_v"] = np.ascontiguousarray(w0_v[full_perm, :]).tobytes()
+    elif shape.arch == 2 and shape.in_buckets > 1:
         out["w0_base"] = np.ascontiguousarray(w0_base[:, full_perm]).tobytes()
         out["w0_delta"] = np.ascontiguousarray(w0_delta[:, :, full_perm]).tobytes()
     else:
@@ -432,23 +581,34 @@ def zero_dead_w0_rows(shape: Shape, blobs: dict[str, bytes]) -> dict[str, bytes]
     row_bytes = shape.ft * (1 if shape.w0_bits == 8 else 2)
     zeros = bytes(row_bytes)
 
-    def zero_blocks(key: str, buckets: int, rbytes: int) -> None:
+    def zero_blocks(key: str, buckets: int, rbytes: int, zero_wrong_king: bool = False) -> None:
         if key not in out:
             return
         z = bytes(rbytes)
         buf = bytearray(out[key])
+        exp_layout = expand_layout(shape.layout) if zero_wrong_king else ()
         for b in range(buckets):
             base = b * FEATURES
             for feat in DEAD_W0_FEATURES:
                 off = (base + feat) * rbytes
                 buf[off : off + rbytes] = z
+            if zero_wrong_king:
+                for sq in range(64):
+                    if exp_layout[sq] != b:
+                        off = (base + 5 * 64 + sq) * rbytes
+                        buf[off : off + rbytes] = z
         out[key] = bytes(buf)
 
-    if shape.arch == 2 and shape.in_buckets > 1:
+    if shape.arch == 3:
         zero_blocks("w0_base", 1, row_bytes)
-        zero_blocks("w0_delta", shape.in_buckets, row_bytes)
+        zero_blocks("w0_u", shape.in_buckets, shape.rank, zero_wrong_king=True)
         zero_blocks("psqt_base", 1, shape.out_buckets * 2)
-        zero_blocks("psqt_delta", shape.in_buckets, shape.out_buckets * 2)
+        zero_blocks("psqt_delta", shape.in_buckets, shape.out_buckets * 2, zero_wrong_king=True)
+    elif shape.arch == 2 and shape.in_buckets > 1:
+        zero_blocks("w0_base", 1, row_bytes)
+        zero_blocks("w0_delta", shape.in_buckets, row_bytes, zero_wrong_king=True)
+        zero_blocks("psqt_base", 1, shape.out_buckets * 2)
+        zero_blocks("psqt_delta", shape.in_buckets, shape.out_buckets * 2, zero_wrong_king=True)
     else:
         zero_blocks("w0", shape.in_buckets, row_bytes)
         if shape.arch == 2:
@@ -467,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layout", choices=sorted(LAYOUTS), default="kb4")
     parser.add_argument("--out-buckets", type=int, default=8)
     parser.add_argument("--w0-bits", type=int, choices=(8, 16), default=8)
+    parser.add_argument("--rank", type=int, default=32, help="layered_v4 low-rank factor dimension")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--b0-mean", type=float, default=40.0, help="random: mean FT bias (lower = sparser)")
     parser.add_argument("--permute-fens", type=Path, help="cluster layered FT pairs using activations on these FENs")
@@ -483,9 +644,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.from_net:
         raw = args.from_net.read_bytes()
         shape = read_shape(raw)
-        blobs = split_blocks(shape, raw, 84)
+        blobs = split_blocks(shape, raw, shape.header_size)
     else:
-        shape = Shape(ARCHS[args.arch], args.ft, LAYOUTS[args.layout], args.out_buckets, w0_bits=args.w0_bits)
+        rank = args.rank if args.arch == "layered_v4" else 0
+        uv_mul = 1024 if args.arch == "layered_v4" else 0
+        shape = Shape(ARCHS[args.arch], args.ft, LAYOUTS[args.layout], args.out_buckets, w0_bits=args.w0_bits, rank=rank, uv_mul=uv_mul)
         shape.check()
         blobs = random_blobs(shape, args.seed, args.b0_mean)
     blobs = compress_v3_w0(shape, blobs, args.delta_thr, args.delta_step, args.w0_step)
@@ -494,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.keep_dead_rows:
         blobs = zero_dead_w0_rows(shape, blobs)
     write_per2(args.output, shape, blobs)
-    arch = {0: "simple", 1: "layered", 2: "layered_v3"}[shape.arch]
+    arch = {0: "simple", 1: "layered", 2: "layered_v3", 3: "layered_v4"}[shape.arch]
     print(
         f"wrote {args.output} arch={arch} ft={shape.ft} in_buckets={shape.in_buckets} "
         f"out_buckets={shape.out_buckets} w0_bits={shape.w0_bits} bytes={shape.file_size()}"
