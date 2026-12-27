@@ -219,6 +219,33 @@ inline void sub2_add2_i8(int16_t* dst, const int16_t* src, const int8_t* s0, con
     _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 48), v3);
   }
 }
+inline void sub_add_many_i8(int16_t* dst, const int16_t* src, const int8_t* const* subs, int n_sub,
+                            const int8_t* const* adds, int n_add, int n) {
+  for (int i = 0; i < n; i += 64) {
+    __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+    __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16));
+    __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+    __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 48));
+    for (int k = 0; k < n_sub; ++k) {
+      const int8_t* s = subs[k];
+      v0 = _mm256_sub_epi16(v0, load_i8_as_i16(s + i));
+      v1 = _mm256_sub_epi16(v1, load_i8_as_i16(s + i + 16));
+      v2 = _mm256_sub_epi16(v2, load_i8_as_i16(s + i + 32));
+      v3 = _mm256_sub_epi16(v3, load_i8_as_i16(s + i + 48));
+    }
+    for (int k = 0; k < n_add; ++k) {
+      const int8_t* a = adds[k];
+      v0 = _mm256_add_epi16(v0, load_i8_as_i16(a + i));
+      v1 = _mm256_add_epi16(v1, load_i8_as_i16(a + i + 16));
+      v2 = _mm256_add_epi16(v2, load_i8_as_i16(a + i + 32));
+      v3 = _mm256_add_epi16(v3, load_i8_as_i16(a + i + 48));
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 16), v1);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 32), v2);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 48), v3);
+  }
+}
 #elif defined(__wasm_simd128__)
 inline void add_col(int16_t* acc, const int16_t* col, int n) {
   for (int i = 0; i < n; i += 8)
@@ -338,6 +365,25 @@ inline void sub2_add2_i8(int16_t* dst, const int16_t* src, const int8_t* s0, con
     wasm_v128_store(dst + i + 8, hi);
   }
 }
+inline void sub_add_many_i8(int16_t* dst, const int16_t* src, const int8_t* const* subs, int n_sub,
+                            const int8_t* const* adds, int n_add, int n) {
+  for (int i = 0; i < n; i += 16) {
+    v128_t lo = wasm_v128_load(src + i);
+    v128_t hi = wasm_v128_load(src + i + 8);
+    for (int k = 0; k < n_sub; ++k) {
+      const v128_t rs = wasm_v128_load(subs[k] + i);
+      lo = wasm_i16x8_sub(lo, wasm_i16x8_extend_low_i8x16(rs));
+      hi = wasm_i16x8_sub(hi, wasm_i16x8_extend_high_i8x16(rs));
+    }
+    for (int k = 0; k < n_add; ++k) {
+      const v128_t ra = wasm_v128_load(adds[k] + i);
+      lo = wasm_i16x8_add(lo, wasm_i16x8_extend_low_i8x16(ra));
+      hi = wasm_i16x8_add(hi, wasm_i16x8_extend_high_i8x16(ra));
+    }
+    wasm_v128_store(dst + i, lo);
+    wasm_v128_store(dst + i + 8, hi);
+  }
+}
 #else
 inline int16_t wrap16(int v) { return static_cast<int16_t>(static_cast<uint16_t>(v)); }
 inline void add_col(int16_t* acc, const int16_t* col, int n) {
@@ -393,7 +439,64 @@ inline void sub2_add2_i8(int16_t* dst, const int16_t* src, const int8_t* s0, con
     dst[i] = wrap16(src[i] - static_cast<int16_t>(s0[i]) - static_cast<int16_t>(s1[i]) + static_cast<int16_t>(a0[i]) +
                     static_cast<int16_t>(a1[i]));
 }
+inline void sub_add_many_i8(int16_t* dst, const int16_t* src, const int8_t* const* subs, int n_sub,
+                            const int8_t* const* adds, int n_add, int n) {
+  for (int i = 0; i < n; ++i) {
+    int v = src[i];
+    for (int k = 0; k < n_sub; ++k) v -= static_cast<int16_t>(subs[k][i]);
+    for (int k = 0; k < n_add; ++k) v += static_cast<int16_t>(adds[k][i]);
+    dst[i] = wrap16(v);
+  }
+}
 #endif
+
+// Generalized row lists for multi-stream lazy accumulator updates (Phase 2.1).
+// Any incremental feature stream (HalfKA, PP_3Wide pawn pairs, pawn structure,
+// king shield) simply pushes its removed/added int8_t* row pointers here and
+// updates the shared FT accumulator in a single fused memory pass.
+struct RowListsI8 {
+  static constexpr int kMaxRows = 64;
+  const int8_t* sub[kMaxRows];
+  const int8_t* add[kMaxRows];
+  const int16_t* psqt_sub[kMaxRows];
+  const int16_t* psqt_add[kMaxRows];
+  int n_sub = 0;
+  int n_add = 0;
+  int n_psqt_sub = 0;
+  int n_psqt_add = 0;
+
+  inline void push_sub(const int8_t* row, const int16_t* psqt_row = nullptr) {
+    sub[n_sub++] = row;
+    if (psqt_row) psqt_sub[n_psqt_sub++] = psqt_row;
+  }
+  inline void push_add(const int8_t* row, const int16_t* psqt_row = nullptr) {
+    add[n_add++] = row;
+    if (psqt_row) psqt_add[n_psqt_add++] = psqt_row;
+  }
+};
+
+inline void apply_row_lists_i8(int16_t* dst, const int16_t* src, const RowListsI8& rows, int n) {
+  if (rows.n_sub == 1 && rows.n_add == 1) {
+    sub1_add1_i8(dst, src, rows.sub[0], rows.add[0], n);
+  } else if (rows.n_sub == 2 && rows.n_add == 1) {
+    sub2_add1_i8(dst, src, rows.sub[0], rows.sub[1], rows.add[0], n);
+  } else if (rows.n_sub == 2 && rows.n_add == 2) {
+    sub2_add2_i8(dst, src, rows.sub[0], rows.sub[1], rows.add[0], rows.add[1], n);
+  } else if (rows.n_sub == 0 && rows.n_add == 0) {
+    std::memcpy(dst, src, static_cast<std::size_t>(n) * sizeof(int16_t));
+  } else {
+    sub_add_many_i8(dst, src, rows.sub, rows.n_sub, rows.add, rows.n_add, n);
+  }
+}
+
+inline void apply_psqt_lists(int32_t* dst, const int32_t* src, const RowListsI8& rows) {
+  for (int k = 0; k < 8; ++k) {
+    int32_t v = src[k];
+    for (int j = 0; j < rows.n_psqt_sub; ++j) v -= rows.psqt_sub[j][k];
+    for (int j = 0; j < rows.n_psqt_add; ++j) v += rows.psqt_add[j][k];
+    dst[k] = v;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Simple head: sum of clamp(x, 0, qa)^2 * w. Same bound as PER1: with
@@ -1183,45 +1286,21 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
         const int mirror = stack[i].acc.mirror[p];
         auto feat = [&](Piece pc, Square sq) -> int { return per2_feature(p, bucket, mirror, pc, sq); };
         auto col = [&](int f) -> const int8_t* { return w0_8 + static_cast<std::size_t>(f) * ft; };
-        if (d.num_sub == 1 && d.num_add == 1) {
-          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
-          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
-          sub1_add1_i8(dst, src, col(s0), col(a0), ft);
-          if (psqt) {
-            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
-            int32_t* pdst = stack[i].acc.psqt[p].data();
-            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
-            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
-            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] + pa0[k];
-          }
-        } else if (d.num_sub == 2 && d.num_add == 1) {
-          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
-          const int s1 = feat(d.sub_pc[1], d.sub_sq[1]);
-          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
-          sub2_add1_i8(dst, src, col(s0), col(s1), col(a0), ft);
-          if (psqt) {
-            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
-            int32_t* pdst = stack[i].acc.psqt[p].data();
-            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
-            const int16_t* ps1 = psqt + static_cast<std::size_t>(s1) * 8;
-            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
-            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] - ps1[k] + pa0[k];
-          }
-        } else if (d.num_sub == 2 && d.num_add == 2) {
-          const int s0 = feat(d.sub_pc[0], d.sub_sq[0]);
-          const int s1 = feat(d.sub_pc[1], d.sub_sq[1]);
-          const int a0 = feat(d.add_pc[0], d.add_sq[0]);
-          const int a1 = feat(d.add_pc[1], d.add_sq[1]);
-          sub2_add2_i8(dst, src, col(s0), col(s1), col(a0), col(a1), ft);
-          if (psqt) {
-            const int32_t* psrc = stack[i - 1].acc.psqt[p].data();
-            int32_t* pdst = stack[i].acc.psqt[p].data();
-            const int16_t* ps0 = psqt + static_cast<std::size_t>(s0) * 8;
-            const int16_t* ps1 = psqt + static_cast<std::size_t>(s1) * 8;
-            const int16_t* pa0 = psqt + static_cast<std::size_t>(a0) * 8;
-            const int16_t* pa1 = psqt + static_cast<std::size_t>(a1) * 8;
-            for (int k = 0; k < 8; ++k) pdst[k] = psrc[k] - ps0[k] - ps1[k] + pa0[k] + pa1[k];
-          }
+        auto pcol = [&](int f) -> const int16_t* {
+          return psqt ? (psqt + static_cast<std::size_t>(f) * 8) : nullptr;
+        };
+        RowListsI8 rows;
+        for (int j = 0; j < d.num_sub; ++j) {
+          const int f = feat(d.sub_pc[j], d.sub_sq[j]);
+          rows.push_sub(col(f), pcol(f));
+        }
+        for (int j = 0; j < d.num_add; ++j) {
+          const int f = feat(d.add_pc[j], d.add_sq[j]);
+          rows.push_add(col(f), pcol(f));
+        }
+        apply_row_lists_i8(dst, src, rows, ft);
+        if (psqt) {
+          apply_psqt_lists(stack[i].acc.psqt[p].data(), stack[i - 1].acc.psqt[p].data(), rows);
         }
         stack[i].computed[p] = true;
       }
