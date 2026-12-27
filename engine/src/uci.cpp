@@ -300,6 +300,13 @@ void Uci::handle_go(UciCursor& is) {
 
   search_.set_position(pos_);
   search_.prepare();
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  {
+    SearchInfo info = search_.go_prepared(limits);
+    std::printf("bestmove %s\n", info.best_move ? move_to_uci(info.best_move).c_str() : "0000");
+    std::fflush(stdout);
+  }
+#else
   search_thread_ = std::thread([this, limits]() {
     SearchInfo info = search_.go_prepared(limits);
     static std::mutex io_mu;
@@ -307,6 +314,7 @@ void Uci::handle_go(UciCursor& is) {
     std::printf("bestmove %s\n", info.best_move ? move_to_uci(info.best_move).c_str() : "0000");
     std::fflush(stdout);
   });
+#endif
 }
 
 void Uci::handle_setoption(UciCursor& is) {

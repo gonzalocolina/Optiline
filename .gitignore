@@ -64,3 +64,4 @@ experiments/profiles/
 !experiments/**/report.md
 !experiments/**/kpi_weekly.md
 third_party/rocm-shim/
+third_party/stockfish-wasm/

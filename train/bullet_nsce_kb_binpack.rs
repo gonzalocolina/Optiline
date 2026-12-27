@@ -309,7 +309,8 @@ fn main() {
     let wdl_end = env_f32("NSCE_WDL_END", wdl_proportion);
     let eval_scale = env_f32("NSCE_EVAL_SCALE", 400.0);
     let l0w_decay = env_f32("NSCE_L0W_DECAY", 0.01);
-    println!("wdl_proportion={wdl_proportion}->{wdl_end} eval_scale={eval_scale} l0w_decay={l0w_decay} sparsity_loss={sparsity_loss}");
+    let qat = env_usize("NSCE_QAT", 0) != 0;
+    println!("wdl_proportion={wdl_proportion}->{wdl_end} eval_scale={eval_scale} l0w_decay={l0w_decay} sparsity_loss={sparsity_loss} qat={qat}");
     println!("binpacks={binpacks}");
     println!(
         "graph={arch_name} ft={ft} layout={layout_name} in_buckets={in_buckets} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} qa={qa} lr={initial_lr} batch={batch_size}"
@@ -450,25 +451,28 @@ fn main() {
                     Shape::new(ft, 1),
                     InitSettings::Normal { mean: l0_bias_init, stdev: 0.02 },
                 );
-                let l0f_rep = l0f.repeat(in_buckets);
-                let ft_pass = |input| l0f_rep.matmul(input) + l0v.matmul(l0u.matmul(input)) + l0b;
+                let l0f_rep = (if qat { l0f.faux_quantise(qa as f32, true) } else { l0f }).repeat(in_buckets);
+                let l0b_eff = if qat { l0b.faux_quantise(qa as f32, true) } else { l0b };
+                let ft_pass = |input| l0f_rep.matmul(input) + l0v.matmul(l0u.matmul(input)) + l0b_eff;
                 let stm_acc = ft_pass(stm_inputs);
                 let ntm_acc = ft_pass(ntm_inputs);
                 let stm = stm_acc.slice_rows(0, ft / 2).crelu() * stm_acc.slice_rows(ft / 2, ft).crelu();
                 let ntm = ntm_acc.slice_rows(0, ft / 2).crelu() * ntm_acc.slice_rows(ft / 2, ft).crelu();
                 let l0_out = stm.concat(ntm);
+                let l0_out = if qat { l0_out.faux_quantise(qa as f32, true) } else { l0_out };
 
                 let psqtf = builder.new_weights("psqtf", Shape::new(OUTPUT_BUCKETS, 768), InitSettings::Zeroed);
                 let psqt = builder.new_weights("psqt", Shape::new(OUTPUT_BUCKETS, 768 * in_buckets), InitSettings::Zeroed)
                     + psqtf.repeat(in_buckets);
                 let psqt_out = (psqt.matmul(stm_inputs) - psqt.matmul(ntm_inputs)).select(output_buckets);
 
+                let l1_weights = builder.new_weights(
+                    "l1w",
+                    (OUTPUT_BUCKETS * L2, ft),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                );
                 let l1 = Affine {
-                    weights: builder.new_weights(
-                        "l1w",
-                        (OUTPUT_BUCKETS * L2, ft),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
-                    ),
+                    weights: if qat { l1_weights.faux_quantise(64.0, true) } else { l1_weights },
                     bias: builder.new_weights(
                         "l1b",
                         (OUTPUT_BUCKETS * L2, 1),
@@ -539,6 +543,10 @@ fn main() {
                 let l0f = builder.new_weights("l0f", Shape::new(ft, 768), l0f_init);
                 l0.weights = l0.weights + l0f.repeat(in_buckets);
             }
+            if qat {
+                l0.weights = l0.weights.faux_quantise(qa as f32, true);
+                l0.bias = l0.bias.faux_quantise(qa as f32, true);
+            }
             if is_v3 {
                 let mut psqt = builder.new_weights(
                     "psqt",
@@ -550,12 +558,13 @@ fn main() {
                     psqt = psqt + psqtf.repeat(in_buckets);
                 }
                 let psqt_out = (psqt.matmul(stm_inputs) - psqt.matmul(ntm_inputs)).select(output_buckets);
+                let l1_weights = builder.new_weights(
+                    "l1w",
+                    (OUTPUT_BUCKETS * L2, ft),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                );
                 let l1 = Affine {
-                    weights: builder.new_weights(
-                        "l1w",
-                        (OUTPUT_BUCKETS * L2, ft),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
-                    ),
+                    weights: if qat { l1_weights.faux_quantise(64.0, true) } else { l1_weights },
                     bias: builder.new_weights(
                         "l1b",
                         (OUTPUT_BUCKETS * L2, 1),
@@ -579,6 +588,7 @@ fn main() {
                 let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
                 let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
                 let l0_out = stm.concat(ntm);
+                let l0_out = if qat { l0_out.faux_quantise(qa as f32, true) } else { l0_out };
                 let l1_out = l1.forward(l0_out).select(output_buckets);
                 let core = l1_out.slice_rows(0, 15);
                 let skip = l1_out.slice_rows(15, 16);
@@ -592,12 +602,13 @@ fn main() {
                 }
                 (out, loss)
             } else if layered {
+                let l1_weights = builder.new_weights(
+                    "l1w",
+                    (OUTPUT_BUCKETS * L2, ft),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                );
                 let l1 = Affine {
-                    weights: builder.new_weights(
-                        "l1w",
-                        (OUTPUT_BUCKETS * L2, ft),
-                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
-                    ),
+                    weights: if qat { l1_weights.faux_quantise(64.0, true) } else { l1_weights },
                     bias: builder.new_weights(
                         "l1b",
                         (OUTPUT_BUCKETS * L2, 1),
@@ -622,6 +633,7 @@ fn main() {
                 let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
                 let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
                 let l0_out = stm.concat(ntm);
+                let l0_out = if qat { l0_out.faux_quantise(qa as f32, true) } else { l0_out };
                 let h1 = l1.forward(l0_out).select(output_buckets).screlu();
                 let h2 = l2.forward(h1).select(output_buckets).screlu();
                 let out = l3.forward(h2).select(output_buckets);
@@ -730,7 +742,7 @@ fn main() {
         format!(" init={init_ckpt}")
     };
     let graph_id = format!(
-        "kb arch={arch_name} ft={ft} layout={layout_name} rank={rank} pow={loss_power:.2} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} filter={filter_spec} lr={initial_lr}->{final_lr:.6} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} sp={sparsity_loss:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
+        "kb arch={arch_name} ft={ft} layout={layout_name} rank={rank} pow={loss_power:.2} out_buckets={OUTPUT_BUCKETS} w0_bits={w0_bits} qat={qat} filter={filter_spec} lr={initial_lr}->{final_lr:.6} warmup={warmup_batches} l1b={l1_bias_init:.2} batch={batch_size} wdl={wdl_proportion:.4}-{wdl_end:.4} scale={eval_scale:.1} l0wd={l0w_decay:.4} sp={sparsity_loss:.4} superbatches={superbatches}x{batches_per_superbatch} data={data_id}{init_tag} sha256={graph_sha}"
     );
     ensure_graph_dir(Path::new(&output_directory), &graph_id);
 
