@@ -1,0 +1,104 @@
+diff --git a/crates/gpu/src/pointwise/transforms.rs b/crates/gpu/src/pointwise/transforms.rs
+index f1621ee..7a57ca5 100644
+--- a/crates/gpu/src/pointwise/transforms.rs
++++ b/crates/gpu/src/pointwise/transforms.rs
+@@ -53,38 +53,74 @@ impl IRTransform for FusePointwise {
+                 .filter_map(|op| op.data().downcast::<FusedPointwise>().map(|_| op.id()))
+                 .collect::<Vec<_>>();
+ 
+-            for (i, &op_i) in ops.iter().enumerate() {
+-                'inner: for &op_j in ops.iter().skip(i + 1) {
+-                    if failed.contains(&(op_i, op_j)) {
+-                        continue;
+-                    }
++            // Only pairs sharing a producer->consumer edge or a common input can strictly
++            // reduce memory traffic (new_cost < old_cost). Indexing by NodeId avoids O(N^2)
++            // all-pairs graph reachability and subgraph cloning across disjoint ops.
++            let mut topo_pos = BTreeMap::new();
++            let mut consumers_by_node: BTreeMap<NodeId, Vec<OpId>> = BTreeMap::new();
++            for (idx, &op_id) in ops.iter().enumerate() {
++                topo_pos.insert(op_id, idx);
++                let op = ir.get_op(op_id)?;
++                for &inp in op.inputs() {
++                    consumers_by_node.entry(inp).or_default().push(op_id);
++                }
++            }
+ 
+-                    if cache.contains_key(&(op_i, op_j)) {
+-                        candidates.insert((op_i, op_j));
+-                        continue 'inner;
++            let mut neighbor_pairs = BTreeSet::new();
++            for (idx_i, &op_i) in ops.iter().enumerate() {
++                let op = ir.get_op(op_i)?;
++                // 1) Direct producer -> consumer pairs
++                for &out in op.outputs() {
++                    if let Some(cons) = consumers_by_node.get(&out) {
++                        for &op_j in cons {
++                            if topo_pos.get(&op_j).copied().unwrap_or(0) > idx_i {
++                                neighbor_pairs.insert((op_i, op_j));
++                            }
++                        }
+                     }
+-
+-                    // `op_i` comes before `op_j` in topo ordering so know that if there is a
+-                    // dependency then `op_j` is dependent on `op_i` we can only fuse `op_i`
+-                    // and `op_j` if there does not exist an in between op that is dependent
+-                    // on `op_i` and is depended upon by `op_j`
+-                    if can_fuse(ir, op_i, op_j)? {
+-                        let (subgraph, inputs, outputs) = fuse_subgraphs(ir, op_i, op_j)?;
+-                        if let Some(pntwise) = FusedPointwise::new(subgraph.clone(), &self.0)? {
+-                            let new_cost = pntwise.ir.estimate_memory_cost()?;
+-                            let old_cost = *costs.get(&op_i).unwrap() + *costs.get(&op_j).unwrap();
+-
+-                            if new_cost.get() <= old_cost.get() {
+-                                let saving = old_cost.get() - new_cost.get();
+-                                cache.insert((op_i, op_j), (pntwise, inputs, outputs, new_cost, saving));
+-                                candidates.insert((op_i, op_j));
+-                                continue 'inner;
++                }
++                // 2) Sibling pairs sharing an input
++                for &inp in op.inputs() {
++                    if let Some(sibs) = consumers_by_node.get(&inp) {
++                        for &op_j in sibs {
++                            if topo_pos.get(&op_j).copied().unwrap_or(0) > idx_i {
++                                neighbor_pairs.insert((op_i, op_j));
+                             }
+                         }
+                     }
++                }
++            }
+ 
+-                    failed.insert((op_i, op_j));
++            for (op_i, op_j) in neighbor_pairs {
++                if failed.contains(&(op_i, op_j)) {
++                    continue;
+                 }
++
++                if cache.contains_key(&(op_i, op_j)) {
++                    candidates.insert((op_i, op_j));
++                    continue;
++                }
++
++                // `op_i` comes before `op_j` in topo ordering so know that if there is a
++                // dependency then `op_j` is dependent on `op_i` we can only fuse `op_i`
++                // and `op_j` if there does not exist an in between op that is dependent
++                // on `op_i` and is depended upon by `op_j`
++                if can_fuse(ir, op_i, op_j)? {
++                    let (subgraph, inputs, outputs) = fuse_subgraphs(ir, op_i, op_j)?;
++                    if let Some(pntwise) = FusedPointwise::new(subgraph.clone(), &self.0)? {
++                        let new_cost = pntwise.ir.estimate_memory_cost()?;
++                        let old_cost = *costs.get(&op_i).unwrap() + *costs.get(&op_j).unwrap();
++
++                        if new_cost.get() < old_cost.get() {
++                            let saving = old_cost.get() - new_cost.get();
++                            cache.insert((op_i, op_j), (pntwise, inputs, outputs, new_cost, saving));
++                            candidates.insert((op_i, op_j));
++                            continue;
++                        }
++                    }
++                }
++
++                failed.insert((op_i, op_j));
+             }
+ 
+             if candidates.is_empty() {
