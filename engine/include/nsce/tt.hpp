@@ -49,6 +49,7 @@ class TranspositionTable {
 
   std::unique_ptr<Cluster[]> table_;
   std::size_t size_ = 0;
+  std::size_t mask_ = 0;
   uint8_t generation_ = 0;
 };
 

@@ -20,6 +20,7 @@ void generate_legal(const Position& pos, MoveList& list);
 void generate_legal_evasions(const Position& pos, MoveList& list);
 void generate_legal_noisy(const Position& pos, MoveList& list);
 void generate_legal_quiets(const Position& pos, MoveList& list);
+void generate_legal_quiets_with_threats(const Position& pos, MoveList& list, Bitboard enemy_attacks);
 void generate_captures(const Position& pos, MoveList& list);
 void generate_noisy(const Position& pos, MoveList& list);
 void generate_pseudo_legal(const Position& pos, MoveList& list);

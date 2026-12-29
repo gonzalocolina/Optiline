@@ -129,7 +129,7 @@ struct PawnCacheEntry {
   int score = 0;
   bool valid = false;
 };
-constexpr std::size_t kPawnCacheSize = 8192;  // 8192 × 16 B = 128 KiB per thread
+constexpr std::size_t kPawnCacheSize = 2048;  // 2048 × 16 B = 32 KiB per thread (L1/L2 friendly)
 thread_local PawnCacheEntry pawn_cache[kPawnCacheSize];
 
 int cached_pawn_structure(const Position& pos, Bitboard wp, Bitboard bp) {
@@ -149,21 +149,24 @@ int extras_structure(const Position& pos) {
   const Bitboard wp = pos.pieces(WHITE, PAWN);
   const Bitboard bp = pos.pieces(BLACK, PAWN);
 
-  if (popcount(pos.pieces(WHITE, BISHOP)) >= 2) score += 35;
-  if (popcount(pos.pieces(BLACK, BISHOP)) >= 2) score -= 35;
+  if (pos.piece_count(WHITE, BISHOP) >= 2) score += 35;
+  if (pos.piece_count(BLACK, BISHOP) >= 2) score -= 35;
 
   score += cached_pawn_structure(pos, wp, bp);
 
-  auto shield = [&](Color c) {
-    Square king = pos.king_square(c);
-    const int file = file_of(king);
-    Bitboard files = FileBB[file];
-    if (file > 0) files |= FileBB[file - 1];
-    if (file < 7) files |= FileBB[file + 1];
-    const Bitboard rank = (c == WHITE) ? Rank2BB : Rank7BB;
-    return popcount(pos.pieces(c, PAWN) & files & rank);
+  constexpr Bitboard kKingShieldFiles[8] = {
+      FileBB[0] | FileBB[1],
+      FileBB[0] | FileBB[1] | FileBB[2],
+      FileBB[1] | FileBB[2] | FileBB[3],
+      FileBB[2] | FileBB[3] | FileBB[4],
+      FileBB[3] | FileBB[4] | FileBB[5],
+      FileBB[4] | FileBB[5] | FileBB[6],
+      FileBB[5] | FileBB[6] | FileBB[7],
+      FileBB[6] | FileBB[7],
   };
-  score += 12 * (shield(WHITE) - shield(BLACK));
+  const int w_shield = popcount(wp & kKingShieldFiles[file_of(pos.king_square(WHITE))] & Rank2BB);
+  const int b_shield = popcount(bp & kKingShieldFiles[file_of(pos.king_square(BLACK))] & Rank7BB);
+  score += 12 * (w_shield - b_shield);
   return score;
 }
 

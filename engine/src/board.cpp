@@ -98,6 +98,39 @@ void Position::clear() {
   nnue_acc_ = {};
 }
 
+inline void Position::put_piece_board(Piece pc, Square s) {
+  board_[s] = pc;
+  const Bitboard b = square_bb(s);
+  const Color c = color_of(pc);
+  const PieceType pt = type_of(pc);
+  by_color_[c] |= b;
+  by_type_[pt] |= b;
+  ++piece_counts_[c][pt];
+  occupied_ |= b;
+}
+
+inline void Position::remove_piece_board(Square s) {
+  const Piece pc = board_[s];
+  const Bitboard b = square_bb(s);
+  const Color c = color_of(pc);
+  const PieceType pt = type_of(pc);
+  by_color_[c] &= ~b;
+  by_type_[pt] &= ~b;
+  --piece_counts_[c][pt];
+  occupied_ &= ~b;
+  board_[s] = NO_PIECE;
+}
+
+inline void Position::move_piece_board(Square from, Square to) {
+  const Piece pc = board_[from];
+  const Bitboard from_to = square_bb(from) | square_bb(to);
+  by_color_[color_of(pc)] ^= from_to;
+  by_type_[type_of(pc)] ^= from_to;
+  occupied_ ^= from_to;
+  board_[to] = pc;
+  board_[from] = NO_PIECE;
+}
+
 void Position::put_piece(Piece pc, Square s) {
   attacks_valid_ = false;
   nnue_acc_.threats_valid = false;
@@ -167,7 +200,7 @@ void Position::refresh_nnue() {
       nnue_lazy_ = true;
       nnue_live_ = true;
       acc_ply_ = 0;
-      if (acc_stack_.empty()) acc_stack_.resize(1);
+      if (acc_stack_.size() < 144) acc_stack_.resize(144);
       acc_stack_[0].acc = {};
       nnue_->refresh(*this, acc_stack_[0].acc);
       acc_stack_[0].computed = {true, true};
@@ -355,8 +388,8 @@ Bitboard Position::compute_blockers_for_king() const {
   const Square king = king_square(us);
   const Bitboard occupied = occupied_;
   Bitboard pinned = 0;
-  Bitboard snipers = (bishop_attacks_bb(king, 0) & (pieces(~us, BISHOP) | pieces(~us, QUEEN))) |
-                     (rook_attacks_bb(king, 0) & (pieces(~us, ROOK) | pieces(~us, QUEEN)));
+  Bitboard snipers = (bishop_pseudo_attacks_bb(king) & (pieces(~us, BISHOP) | pieces(~us, QUEEN))) |
+                     (rook_pseudo_attacks_bb(king) & (pieces(~us, ROOK) | pieces(~us, QUEEN)));
   while (snipers) {
     const Square sniper = pop_lsb(snipers);
     const Bitboard blockers = between_bb(king, sniper) & occupied;
@@ -425,23 +458,26 @@ bool Position::is_draw() const {
 
 bool Position::is_draw_in_search(std::size_t root_history_size) const {
   if (is_fifty_or_material_draw()) return true;
+  if (halfmove_ < 4) return false;
 
   int reps = 1;
-  int current = static_cast<int>(history_keys_.size()) - 1;
-  int earliest = std::max(static_cast<int>(repetition_start_), current - halfmove_);
-  for (int i = current - 2; i >= earliest; i -= 2) {
+  const int current = static_cast<int>(history_keys_.size()) - 1;
+  const int earliest = std::max(static_cast<int>(repetition_start_), current - halfmove_);
+  for (int i = current - 4; i >= earliest; i -= 2) {
     if (history_keys_[i] != key_) continue;
     if (static_cast<std::size_t>(i) >= root_history_size || ++reps >= 3) return true;
   }
   return false;
 }
 
-void Position::do_move(Move m, StateInfo& st) {
+void Position::do_move(Move m, StateInfo& st, bool known_no_check) {
   st.castling = castling_;
   st.ep_square = ep_square_;
   st.halfmove_clock = halfmove_;
   st.captured = NO_PIECE;
   st.key = key_;
+  st.pawn_key = pawn_key_;
+  st.nonpawn_key = nonpawn_key_;
   st.checkers = checkers_;
   st.repetition_start = repetition_start_;
 
@@ -546,7 +582,7 @@ void Position::do_move(Move m, StateInfo& st) {
 
   if (nnue_lazy_) {
     const int next_ply = acc_ply_ + 1;
-    if (next_ply >= static_cast<int>(acc_stack_.size())) acc_stack_.resize(next_ply + 1);
+    if (next_ply >= static_cast<int>(acc_stack_.size())) [[unlikely]] acc_stack_.resize(next_ply + 16);
     const NnueAccNode& prev = acc_stack_[acc_ply_];
     NnueAccNode& cur = acc_stack_[next_ply];
     cur.dirty = dirty;
@@ -581,7 +617,13 @@ void Position::do_move(Move m, StateInfo& st) {
   side_ = them;
   if (us == BLACK) ++fullmove_;
 
-  update_checkers();
+  if (known_no_check) {
+    checkers_ = 0;
+    blockers_valid_ = false;
+    attacks_valid_ = false;
+  } else {
+    update_checkers();
+  }
   history_keys_.push_back(key_);
 #ifndef NDEBUG
   if (key_ != compute_key()) {
@@ -608,7 +650,32 @@ void Position::undo_move(Move m, const StateInfo& st) {
   blockers_valid_ = false;
   attacks_valid_ = false;
   repetition_start_ = st.repetition_start;
-  if (nnue_lazy_) --acc_ply_;
+  if (nnue_lazy_ || !nnue_live_) {
+    pawn_key_ = st.pawn_key;
+    nonpawn_key_ = st.nonpawn_key;
+    if (nnue_lazy_) --acc_ply_;
+    if (m.is_castle()) {
+      const bool kingside = file_of(to) > file_of(from);
+      const Square rfrom = kingside ? (us == WHITE ? SQ_H1 : SQ_H8) : (us == WHITE ? SQ_A1 : SQ_A8);
+      const Square rto = kingside ? (us == WHITE ? SQ_F1 : SQ_F8) : (us == WHITE ? SQ_D1 : SQ_D8);
+      move_piece_board(to, from);
+      move_piece_board(rto, rfrom);
+      return;
+    }
+    if (m.is_promotion()) {
+      remove_piece_board(to);
+      put_piece_board(make_piece(us, PAWN), from);
+    } else {
+      move_piece_board(to, from);
+    }
+    if (m.is_ep()) {
+      const Square cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
+      put_piece_board(st.captured, cap_sq);
+    } else if (st.captured != NO_PIECE) {
+      put_piece_board(st.captured, to);
+    }
+    return;
+  }
 
   if (m.is_castle()) {
     bool kingside = file_of(to) > file_of(from);
@@ -640,6 +707,8 @@ void Position::do_null_move(StateInfo& st) {
   st.halfmove_clock = halfmove_;
   st.captured = NO_PIECE;
   st.key = key_;
+  st.pawn_key = pawn_key_;
+  st.nonpawn_key = nonpawn_key_;
   st.checkers = checkers_;
 
   key_ ^= Zobrist::side;

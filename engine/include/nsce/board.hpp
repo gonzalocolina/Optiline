@@ -17,6 +17,8 @@ struct StateInfo {
   int halfmove_clock = 0;
   Piece captured = NO_PIECE;
   Key key = 0;
+  Key pawn_key = 0;
+  Key nonpawn_key = 0;
   Bitboard checkers = 0;
   std::size_t repetition_start = 0;
 };
@@ -29,7 +31,7 @@ class Position {
   void set_startpos();
   std::string fen() const;
 
-  void do_move(Move m, StateInfo& st);
+  void do_move(Move m, StateInfo& st, bool known_no_check = false);
   void undo_move(Move m, const StateInfo& st);
   void do_null_move(StateInfo& st);
   void undo_null_move(const StateInfo& st);
@@ -63,6 +65,9 @@ class Position {
   NnueRefreshCache& nnue_cache() const { return nnue_cache_; }
 
   bool in_check() const { return checkers_ != 0; }
+  bool has_non_pawn_material(Color c) const {
+    return (by_color_[c] & ~(by_type_[PAWN] | by_type_[KING])) != 0;
+  }
   bool is_draw() const;
   bool is_draw_in_search(std::size_t root_history_size) const;
   std::size_t history_size() const { return history_keys_.size(); }
@@ -83,6 +88,9 @@ class Position {
 
  private:
   void clear();
+  void move_piece_board(Square from, Square to);
+  void put_piece_board(Piece pc, Square s);
+  void remove_piece_board(Square s);
   bool is_fifty_or_material_draw() const;
   void update_checkers();
   Key compute_key() const;

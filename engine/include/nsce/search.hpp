@@ -106,7 +106,7 @@ struct SearchStats {
   SearchStats& operator+=(const SearchStats& other);
 };
 
-using PieceToHistory = int16_t[12][SQUARE_NB];
+using PieceToHistory = int16_t[2][PIECE_TYPE_NB][SQUARE_NB];
 
 // Squares the opponent attacks, split by the cheapest attacker: `pawn` by pawns,
 // `minor` by pawns or minors, `rook` by anything up to a rook, `all` by anything.
@@ -143,10 +143,12 @@ struct SearchWorker {
   // [side][origin attacked][target attacked][from * 64 + to]
   int16_t main_history[COLOR_NB][2][2][SQUARE_NB * SQUARE_NB]{};
   int16_t capture_history[12][SQUARE_NB][PIECE_TYPE_NB]{};
-  PieceToHistory continuation[12][SQUARE_NB]{};
-  int pawn_corr[COLOR_NB][kCorrSize]{};
-  int nonpawn_corr[COLOR_NB][kCorrSize]{};
-  int cont_corr[12][SQUARE_NB]{};
+  // Color-symmetric continuation history: [prev_pt][prev_to_pov][same_side][cur_pt][cur_to_pov]
+  // 6 * 64 * 2 * 6 * 64 * 2 B = 576 KiB (half of 1.15 MiB, fits in L2 cache).
+  PieceToHistory continuation[PIECE_TYPE_NB][SQUARE_NB]{};
+  int16_t pawn_corr[COLOR_NB][kCorrSize]{};
+  int16_t nonpawn_corr[COLOR_NB][kCorrSize]{};
+  int16_t cont_corr[12][SQUARE_NB]{};
   Move killers[kMaxPly][2]{};
   Move countermove[12][SQUARE_NB]{};
   Move pv[kMaxPly][kMaxPly]{};
@@ -217,6 +219,8 @@ class Search {
   bool count_node(SearchWorker& w);
   void flush_nodes(SearchWorker& w);
   int quiet_score(const SearchWorker& w, const Position& pos, const SearchStack* ss, Move m) const;
+  void score_quiets(const SearchWorker& w, const Position& pos, const SearchStack* ss, const Move* moves, int* scores,
+                    int begin, int end) const;
   int capture_score(const SearchWorker& w, const Position& pos, Move m) const;
   void update_quiet_histories(SearchWorker& w, const Position& pos, SearchStack* ss, Move m, int bonus);
   void update_continuation(SearchStack* ss, Piece pc, Square to, int bonus);

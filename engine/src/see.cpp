@@ -120,9 +120,11 @@ bool static_exchange_eval_ge(const Position& pos, Move move, int threshold) {
   swap = SeeValue[arriving] - swap;
   if (swap <= 0) return true;
 
-  // Back-rank recaptures can promote pawns mid-exchange; defer to exact swap list.
+  // Back-rank recaptures can promote pawns mid-exchange only if an enemy pawn actually attacks target.
   const int r = rank_of(target);
-  if (r == 0 || r == 7) return static_exchange_eval(pos, move) >= threshold;
+  if ((r == 7 && (pawn_attacks_bb(BLACK, target) & pos.pieces(WHITE, PAWN))) ||
+      (r == 0 && (pawn_attacks_bb(WHITE, target) & pos.pieces(BLACK, PAWN))))
+    return static_exchange_eval(pos, move) >= threshold;
 
   Bitboard occupied = (pos.occupied() & ~square_bb(from)) | square_bb(target);
   if (captured != NO_PIECE) occupied &= ~square_bb(captured_square);
@@ -143,26 +145,26 @@ bool static_exchange_eval_ge(const Position& pos, Move move, int threshold) {
     if ((bb = stm_attackers & pos.pieces(side, PAWN))) {
       swap = SeeValue[PAWN] - swap;
       if (swap < res) break;
-      occupied ^= square_bb(lsb(bb));
+      occupied ^= bb & (~bb + 1);
       attackers |= bishop_attacks_bb(target, occupied) & diag;
     } else if ((bb = stm_attackers & pos.pieces(side, KNIGHT))) {
       swap = SeeValue[KNIGHT] - swap;
       if (swap < res) break;
-      occupied ^= square_bb(lsb(bb));
+      occupied ^= bb & (~bb + 1);
     } else if ((bb = stm_attackers & pos.pieces(side, BISHOP))) {
       swap = SeeValue[BISHOP] - swap;
       if (swap < res) break;
-      occupied ^= square_bb(lsb(bb));
+      occupied ^= bb & (~bb + 1);
       attackers |= bishop_attacks_bb(target, occupied) & diag;
     } else if ((bb = stm_attackers & pos.pieces(side, ROOK))) {
       swap = SeeValue[ROOK] - swap;
       if (swap < res) break;
-      occupied ^= square_bb(lsb(bb));
+      occupied ^= bb & (~bb + 1);
       attackers |= rook_attacks_bb(target, occupied) & orth;
     } else if ((bb = stm_attackers & pos.pieces(side, QUEEN))) {
       swap = SeeValue[QUEEN] - swap;
       if (swap < res) break;
-      occupied ^= square_bb(lsb(bb));
+      occupied ^= bb & (~bb + 1);
       attackers |= (bishop_attacks_bb(target, occupied) & diag) | (rook_attacks_bb(target, occupied) & orth);
     } else {
       // King captures only if the opponent has no remaining attacker.

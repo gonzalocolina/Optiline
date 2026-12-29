@@ -46,7 +46,7 @@ inline Piece make_piece(Color c, PieceType pt) {
 inline Color color_of(Piece pc) { return pc < B_PAWN ? WHITE : BLACK; }
 
 inline PieceType type_of(Piece pc) {
-  return static_cast<PieceType>(static_cast<int>(pc) % 6);
+  return static_cast<PieceType>(pc >= B_PAWN ? static_cast<int>(pc) - 6 : static_cast<int>(pc));
 }
 
 enum Square : int {
@@ -111,10 +111,10 @@ struct Move {
   static constexpr int kEncodingBits = 24;
   static constexpr uint32_t kEncodingMask = (1U << kEncodingBits) - 1;
 
-  uint32_t raw = 0;
+  uint32_t raw;
 
-  Move() = default;
-  explicit Move(uint32_t r) : raw(r) {}
+  constexpr Move() = default;
+  constexpr explicit Move(uint32_t r) : raw(r) {}
 
   static Move make(Square from, Square to, PieceType promo = NO_PIECE_TYPE, int flags = 0) {
     return Move{static_cast<uint32_t>(from) | (static_cast<uint32_t>(to) << 6) |

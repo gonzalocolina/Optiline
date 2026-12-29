@@ -47,12 +47,15 @@ void init_bitboards();
 namespace bb {
 extern std::array<Bitboard, SQUARE_NB> KnightAttacks;
 extern std::array<Bitboard, SQUARE_NB> KingAttacks;
+extern std::array<Bitboard, SQUARE_NB> BishopPseudoAttacks;
+extern std::array<Bitboard, SQUARE_NB> RookPseudoAttacks;
 extern std::array<std::array<Bitboard, SQUARE_NB>, COLOR_NB> PawnAttacks;
 // Plain magic: index = ((occ & mask) * magic) >> shift, with shift = 64 - popcount(mask).
 // Same table sizes as a PEXT index (bishop <= 9 bits, rook <= 12). A multiply is used
 // instead of PEXT because Zen 1/2 microcode PEXT (~18 cycles) and the multiply is
 // also competitive on CPUs where PEXT is single-uop.
 struct Magic {
+  const Bitboard* attacks = nullptr;
   Bitboard mask = 0;
   Bitboard magic = 0;
   int shift = 0;
@@ -60,8 +63,8 @@ struct Magic {
 
 extern std::array<Magic, SQUARE_NB> BishopMagic;
 extern std::array<Magic, SQUARE_NB> RookMagic;
-extern std::array<std::array<Bitboard, 512>, SQUARE_NB> BishopTable;
-extern std::array<std::array<Bitboard, 4096>, SQUARE_NB> RookTable;
+extern std::array<Bitboard, 5248> BishopTable;
+extern std::array<Bitboard, 102400> RookTable;
 extern std::array<std::array<Bitboard, SQUARE_NB>, SQUARE_NB> Between;
 extern std::array<std::array<Bitboard, SQUARE_NB>, SQUARE_NB> Line;
 }  // namespace bb
@@ -73,13 +76,17 @@ inline unsigned magic_index(const bb::Magic& magic, Bitboard occupied) {
 inline Bitboard pawn_attacks_bb(Color c, Square s) { return bb::PawnAttacks[c][s]; }
 inline Bitboard knight_attacks_bb(Square s) { return bb::KnightAttacks[s]; }
 inline Bitboard king_attacks_bb(Square s) { return bb::KingAttacks[s]; }
+inline Bitboard bishop_pseudo_attacks_bb(Square s) { return bb::BishopPseudoAttacks[s]; }
+inline Bitboard rook_pseudo_attacks_bb(Square s) { return bb::RookPseudoAttacks[s]; }
 
 inline Bitboard bishop_attacks_bb(Square s, Bitboard occupied) {
-  return bb::BishopTable[s][magic_index(bb::BishopMagic[s], occupied)];
+  const bb::Magic& m = bb::BishopMagic[s];
+  return m.attacks[magic_index(m, occupied)];
 }
 
 inline Bitboard rook_attacks_bb(Square s, Bitboard occupied) {
-  return bb::RookTable[s][magic_index(bb::RookMagic[s], occupied)];
+  const bb::Magic& m = bb::RookMagic[s];
+  return m.attacks[magic_index(m, occupied)];
 }
 
 inline Bitboard queen_attacks_bb(Square s, Bitboard occupied) {

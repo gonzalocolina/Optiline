@@ -31,6 +31,7 @@ void TranspositionTable::resize(std::size_t mb) {
   while (n * 2 <= entries) n *= 2;
   table_ = std::make_unique<Cluster[]>(n);
   size_ = n;
+  mask_ = n - 1;
   generation_ = 0;
 }
 
@@ -64,7 +65,7 @@ int TranspositionTable::hashfull() const {
 void TranspositionTable::prefetch(Key key) const {
   if (size_ == 0) return;
 #if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(&table_[key & (size_ - 1)], 0, 3);
+  __builtin_prefetch(&table_[key & mask_], 0, 3);
 #else
   (void)key;
 #endif
@@ -72,13 +73,10 @@ void TranspositionTable::prefetch(Key key) const {
 
 bool TranspositionTable::probe(Key key, TTEntry& entry) const {
   if (size_ == 0) return false;
-  const Cluster& cluster = table_[key & (size_ - 1)];
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(&cluster, 0, 3);
-#endif
+  const Cluster& cluster = table_[key & mask_];
   for (const Slot& slot : cluster.slots) {
     const uint64_t payload = slot.payload.load(std::memory_order_relaxed);
-    if (!(payload & kUsedBit)) continue;
+    if (!(payload & kUsedBit)) return false;
     const uint64_t aux = slot.verification.load(std::memory_order_acquire) ^ payload;
     if ((aux & kKeyMask) != (key & kKeyMask)) continue;
 
@@ -111,7 +109,7 @@ void TranspositionTable::store(Key key, int depth, int score, Bound bound, Move 
                                bool is_pv) {
   if (size_ == 0) return;
 
-  Cluster& cluster = table_[key & (size_ - 1)];
+  Cluster& cluster = table_[key & mask_];
   const int clamped_depth = std::clamp(depth, 0, 255);
   uint64_t packed_move = move.raw & Move::kEncodingMask;
   uint64_t eval_bits = eval_storable(eval) ? (static_cast<uint16_t>(eval) | kEvalValidBit) : 0;
@@ -124,7 +122,7 @@ void TranspositionTable::store(Key key, int depth, int score, Bound bound, Move 
     const uint64_t old_payload = slot.payload.load(std::memory_order_relaxed);
     if (!(old_payload & kUsedBit)) {
       if (!empty) empty = &slot;
-      continue;
+      break;
     }
     const uint64_t old_aux = slot.verification.load(std::memory_order_acquire) ^ old_payload;
     const int old_depth = payload_depth(old_payload);

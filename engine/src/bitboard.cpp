@@ -11,13 +11,15 @@ namespace nsce {
 namespace bb {
 std::array<Bitboard, SQUARE_NB> KnightAttacks{};
 std::array<Bitboard, SQUARE_NB> KingAttacks{};
+std::array<Bitboard, SQUARE_NB> BishopPseudoAttacks{};
+std::array<Bitboard, SQUARE_NB> RookPseudoAttacks{};
 std::array<std::array<Bitboard, SQUARE_NB>, COLOR_NB> PawnAttacks{};
 std::array<std::array<Bitboard, SQUARE_NB>, SQUARE_NB> Between{};
 std::array<std::array<Bitboard, SQUARE_NB>, SQUARE_NB> Line{};
 std::array<Magic, SQUARE_NB> BishopMagic{};
 std::array<Magic, SQUARE_NB> RookMagic{};
-std::array<std::array<Bitboard, 512>, SQUARE_NB> BishopTable{};
-std::array<std::array<Bitboard, 4096>, SQUARE_NB> RookTable{};
+std::array<Bitboard, 5248> BishopTable{};
+std::array<Bitboard, 102400> RookTable{};
 }  // namespace bb
 
 namespace {
@@ -97,33 +99,40 @@ constexpr Bitboard kRookMagics[SQUARE_NB] = {
     0x20a001410204842ULL,  0x112600148d181002ULL, 0x11a08231081014ULL,    0x1b05494030032b2ULL,
 };
 
-template <std::size_t Size>
 void init_magic(Square square, const int deltas[4][2], Bitboard magic_number, bb::Magic& magic,
-                std::array<Bitboard, Size>& table) {
+                Bitboard* table_base, std::size_t& offset, std::size_t table_cap) {
   const Bitboard mask = relevant_mask(square, deltas);
-  const int shift = 64 - popcount(mask);
+  const int bits = popcount(mask);
+  const int shift = 64 - bits;
+  const std::size_t size = std::size_t{1} << bits;
+  if (offset + size > table_cap) {
+    std::fprintf(stderr, "nsce: slider magic table overflow on square %d\n", static_cast<int>(square));
+    std::exit(1);
+  }
+  Bitboard* table = table_base + offset;
+  offset += size;
+  magic.attacks = table;
   magic.mask = mask;
   magic.magic = magic_number;
   magic.shift = shift;
 
-  uint8_t seen[Size]{};
-  Bitboard used[Size]{};
+  uint64_t seen[64]{};
   Bitboard subset = 0;
   do {
     const unsigned index = static_cast<unsigned>((subset * magic_number) >> shift);
-    if (index >= Size) {
+    if (index >= size) {
       std::fprintf(stderr, "nsce: slider magic index out of range on square %d\n", static_cast<int>(square));
       std::exit(1);
     }
     const Bitboard attack = sliding_attacks(square, subset, deltas);
-    if (seen[index]) {
-      if (used[index] != attack) {
+    const uint64_t bit = 1ULL << (index & 63U);
+    if (seen[index >> 6] & bit) {
+      if (table[index] != attack) {
         std::fprintf(stderr, "nsce: slider magic collision on square %d\n", static_cast<int>(square));
         std::exit(1);
       }
     } else {
-      seen[index] = 1;
-      used[index] = attack;
+      seen[index >> 6] |= bit;
       table[index] = attack;
     }
     subset = (subset - mask) & mask;
@@ -139,6 +148,8 @@ void init_bitboards() {
   const int knight_d[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
   const int king_d[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
 
+  std::size_t bishop_offset = 0;
+  std::size_t rook_offset = 0;
   for (int sq = 0; sq < SQUARE_NB; ++sq) {
     Square s = static_cast<Square>(sq);
     int f = file_of(s);
@@ -158,8 +169,11 @@ void init_bitboards() {
     if (f > 0 && r > 0) bb::PawnAttacks[BLACK][s] |= square_bb(make_square(f - 1, r - 1));
     if (f < 7 && r > 0) bb::PawnAttacks[BLACK][s] |= square_bb(make_square(f + 1, r - 1));
 
-    init_magic(s, BishopDelta, kBishopMagics[s], bb::BishopMagic[s], bb::BishopTable[s]);
-    init_magic(s, RookDelta, kRookMagics[s], bb::RookMagic[s], bb::RookTable[s]);
+    bb::BishopPseudoAttacks[s] = sliding_attacks(s, 0, BishopDelta);
+    bb::RookPseudoAttacks[s] = sliding_attacks(s, 0, RookDelta);
+    init_magic(s, BishopDelta, kBishopMagics[s], bb::BishopMagic[s], bb::BishopTable.data(), bishop_offset,
+               bb::BishopTable.size());
+    init_magic(s, RookDelta, kRookMagics[s], bb::RookMagic[s], bb::RookTable.data(), rook_offset, bb::RookTable.size());
   }
 
   for (int s1 = 0; s1 < SQUARE_NB; ++s1) {

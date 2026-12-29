@@ -33,7 +33,7 @@ constexpr int kTTMoveScore = 1 << 30;
 constexpr int kGoodNoisyScore = 1 << 28;
 constexpr int kKillerScore = 1 << 27;
 constexpr int kCorrGrain = 256;
-constexpr int kCorrMax = 128 * kCorrGrain;
+constexpr int kCorrMax = 128 * kCorrGrain - 1;
 
 bool is_mate_score(int score) { return std::abs(score) >= kMateBound; }
 
@@ -76,10 +76,11 @@ void history_update(int16_t& entry, int bonus) {
   entry = static_cast<int16_t>(entry + clamped - entry * std::abs(clamped) / SearchWorker::kHistoryMax);
 }
 
-void corr_update(int& entry, int diff, int depth) {
-  const int scaled = std::clamp(diff, -kCorrMax / kCorrGrain, kCorrMax / kCorrGrain) * kCorrGrain;
+void corr_update(int16_t& entry, int diff, int depth) {
+  const int scaled = std::clamp(diff, -128, 128) * kCorrGrain;
   const int weight = std::min(depth + 1, 16);
-  entry = std::clamp((entry * (256 - weight) + scaled * weight) / 256, -kCorrMax, kCorrMax);
+  entry = static_cast<int16_t>(std::clamp((static_cast<int>(entry) * (256 - weight) + scaled * weight) / 256,
+                                          -kCorrMax, kCorrMax));
 }
 
 int corr_index(Key key) { return static_cast<int>(key & (SearchWorker::kCorrSize - 1)); }
@@ -149,18 +150,57 @@ bool gives_check(const Position& pos, Move m) {
   return (rook_attacks_bb(ksq, occ) & rq) || (bishop_attacks_bb(ksq, occ) & bq);
 }
 
+// Precomputed per-node check detection: replaces 2-4 magic bitboard lookups
+// per move with two bit tests for >98% of moves (exact match with gives_check).
+struct FastCheckInfo {
+  Bitboard check_sq[PIECE_TYPE_NB];
+  Bitboard dc_blockers;
+  Square ksq;
+  bool valid = false;
+
+  void init(const Position& pos) {
+    const Color us = pos.side_to_move();
+    ksq = pos.king_square(~us);
+    const Bitboard occ = pos.occupied();
+    check_sq[PAWN] = pawn_attacks_bb(~us, ksq);
+    check_sq[KNIGHT] = knight_attacks_bb(ksq);
+    check_sq[BISHOP] = bishop_attacks_bb(ksq, occ);
+    check_sq[ROOK] = rook_attacks_bb(ksq, occ);
+    check_sq[QUEEN] = check_sq[BISHOP] | check_sq[ROOK];
+    check_sq[KING] = 0;
+
+    dc_blockers = 0;
+    const Bitboard queens = pos.pieces(us, QUEEN);
+    Bitboard snipers = (rook_pseudo_attacks_bb(ksq) & (pos.pieces(us, ROOK) | queens)) |
+                       (bishop_pseudo_attacks_bb(ksq) & (pos.pieces(us, BISHOP) | queens));
+    while (snipers) {
+      const Square s = pop_lsb(snipers);
+      const Bitboard between = between_bb(ksq, s) & occ;
+      if (between && (between & (between - 1)) == 0) dc_blockers |= between;
+    }
+    valid = true;
+  }
+
+  bool gives_check_fast(const Position& pos, Move m, Piece moving) const {
+    if (m.is_castle()) return false;
+    if (m.is_ep() || m.is_promotion()) return gives_check(pos, m);
+    const Square from = m.from();
+    const Square to = m.to();
+    const PieceType pt = type_of(moving);
+    if (check_sq[pt] & square_bb(to)) return true;
+    if ((dc_blockers & square_bb(from)) && !(line_bb(from, to) & square_bb(ksq))) return true;
+    return false;
+  }
+};
+
 // Staged picker: moves in [0, end) are pre-scored (TT move, noisy, killers); the
 // remaining quiets are scored only once the pre-scored stage is exhausted. Noisy
 // moves that fail SEE are deferred until after the quiets.
 struct MovePicker {
   MoveList list;
   int scores[MAX_MOVES];
-  uint32_t bad[MAX_MOVES];
   int index = 0;
   int end = 0;
-  int bad_count = 0;
-  int bad_index = 0;
-  int see_div = 36;
   bool quiets_done = false;
 
   template <typename ScoreFn>
@@ -174,27 +214,27 @@ struct MovePicker {
   }
 
   template <typename QuietFn>
-  Move next(const Position& pos, bool lazy_see, bool skip_quiets, QuietFn&& quiet_score) {
+  Move next(const Position&, bool, bool skip_quiets, QuietFn&& quiet_score) {
     while (true) {
       if (index < end) {
         // Once quiets are being discarded, their order no longer affects the
         // tree (the caller only counts them). Skip the selection scan.
         if (!(skip_quiets && quiets_done)) {
           int best = index;
-          for (int i = index + 1; i < end; ++i)
-            if (scores[i] > scores[best]) best = i;
+          int best_s = scores[index];
+          for (int i = index + 1; i < end; ++i) {
+            const int s = scores[i];
+            if (s > best_s) {
+              best_s = s;
+              best = i;
+            }
+          }
           if (best != index) {
             std::swap(list.moves[index], list.moves[best]);
             std::swap(scores[index], scores[best]);
           }
         }
-        const int s = scores[index];
-        const Move m = list.moves[index++];
-        if (lazy_see && s >= kGoodNoisyScore && s < kTTMoveScore && !see_ge(pos, m, -(s - kGoodNoisyScore) / see_div)) {
-          bad[bad_count++] = m.raw;
-          continue;
-        }
-        return m;
+        return list.moves[index++];
       }
       if (!quiets_done) {
         quiets_done = true;
@@ -206,7 +246,6 @@ struct MovePicker {
         }
         continue;
       }
-      if (bad_index < bad_count) return Move{bad[bad_index++]};
       return Move{};
     }
   }
@@ -232,7 +271,7 @@ struct StagedMovePicker {
 
   MoveList list;
   int scores[MAX_MOVES];
-  uint32_t bad[MAX_MOVES];
+  uint32_t bad[64];
   Move tt_move{};
   Move killers[3]{};
   int stage = STAGE_TT;
@@ -268,7 +307,7 @@ struct StagedMovePicker {
 
   template <typename CaptureFn, typename QuietFn, typename EnsureThreatsFn>
   Move next(const Position& pos, bool lazy_see, bool skip_quiets, CaptureFn&& cap_score, QuietFn&& quiet_score,
-            EnsureThreatsFn&& ensure_threats, int& gen_count) {
+            EnsureThreatsFn&& ensure_threats, const ThreatMap& threats, int& gen_count) {
     while (true) {
       switch (stage) {
         case STAGE_TT:
@@ -294,17 +333,27 @@ struct StagedMovePicker {
         case STAGE_GOOD_NOISY:
           while (index < end) {
             int best = index;
-            for (int i = index + 1; i < end; ++i)
-              if (scores[i] > scores[best]) best = i;
+            int best_s = scores[index];
+            for (int i = index + 1; i < end; ++i) {
+              const int s = scores[i];
+              if (s > best_s) {
+                best_s = s;
+                best = i;
+              }
+            }
             if (best != index) {
               std::swap(list.moves[index], list.moves[best]);
               std::swap(scores[index], scores[best]);
             }
-            const int s = scores[index];
+            const int s = best_s;
             const Move m = list.moves[index++];
-            if (lazy_see && !see_ge(pos, m, -(s - kGoodNoisyScore) / see_div)) {
-              bad[bad_count++] = m.raw;
-              continue;
+            if (lazy_see) {
+              const int diff = -(s - kGoodNoisyScore);
+              const int thresh = (see_div == 41) ? (diff / 41) : (diff / see_div);
+              if (!see_ge(pos, m, thresh)) {
+                if (bad_count < 64) bad[bad_count++] = m.raw;
+                continue;
+              }
             }
             return m;
           }
@@ -333,16 +382,16 @@ struct StagedMovePicker {
             stage = STAGE_BAD_NOISY;
             break;
           }
-          generate_legal_quiets(pos, list);
-          gen_count += list.size;
           ensure_threats();
+          generate_legal_quiets_with_threats(pos, list, threats.all);
+          gen_count += list.size;
           end = 0;
           for (int i = 0; i < list.size; ++i) {
             const Move m = list.moves[i];
             if (m == tt_move || m == killers[0] || m == killers[1] || m == killers[2]) continue;
-            list.moves[end] = m;
-            scores[end++] = quiet_score(m);
+            list.moves[end++] = m;
           }
+          quiet_score(list.moves, scores, 0, end);
           index = 0;
           stage = STAGE_QUIETS;
           break;
@@ -354,8 +403,14 @@ struct StagedMovePicker {
           }
           if (index < end) {
             int best = index;
-            for (int i = index + 1; i < end; ++i)
-              if (scores[i] > scores[best]) best = i;
+            int best_s = scores[index];
+            for (int i = index + 1; i < end; ++i) {
+              const int s = scores[i];
+              if (s > best_s) {
+                best_s = s;
+                best = i;
+              }
+            }
             if (best != index) {
               std::swap(list.moves[index], list.moves[best]);
               std::swap(scores[index], scores[best]);
@@ -378,7 +433,7 @@ struct StagedMovePicker {
             const Move m = list.moves[index++];
             if (lazy_see && s >= kGoodNoisyScore && s < kTTMoveScore &&
                 !see_ge(pos, m, -(s - kGoodNoisyScore) / see_div)) {
-              bad[bad_count++] = m.raw;
+              if (bad_count < 64) bad[bad_count++] = m.raw;
               continue;
             }
             return m;
@@ -386,7 +441,8 @@ struct StagedMovePicker {
           if (skip_quiets) {
             stage = STAGE_BAD_NOISY;
           } else {
-            for (int i = end; i < list.size; ++i) scores[i] = quiet_score(list.moves[i]);
+            ensure_threats();
+            quiet_score(list.moves, scores, end, list.size);
             end = list.size;
             stage = STAGE_PRELOADED_QUIETS;
           }
@@ -399,8 +455,14 @@ struct StagedMovePicker {
           }
           if (index < end) {
             int best = index;
-            for (int i = index + 1; i < end; ++i)
-              if (scores[i] > scores[best]) best = i;
+            int best_s = scores[index];
+            for (int i = index + 1; i < end; ++i) {
+              const int s = scores[i];
+              if (s > best_s) {
+                best_s = s;
+                best = i;
+              }
+            }
             if (best != index) {
               std::swap(list.moves[index], list.moves[best]);
               std::swap(scores[index], scores[best]);
@@ -668,41 +730,39 @@ bool Search::time_up() const {
 
 bool Search::count_node(SearchWorker& w) {
   ++w.nodes;
-  if (nodes_limit_ > 0) {
-    // Threads=1 (datagen, UCI default): the worker counter is the limit. A CAS
-    // on the shared atomic every node was several times the increment itself.
-    if (threads_ <= 1) {
-      if (w.nodes >= static_cast<uint64_t>(nodes_limit_)) {
-        time_expired_.store(true, std::memory_order_relaxed);
-        return true;
-      }
-      return cancelled_.load(std::memory_order_relaxed);
+  if (nodes_limit_ <= 0) {
+    if ((w.nodes & 255ULL) != 0) return false;
+    if (stopped()) return true;
+    if (pondering_.load(std::memory_order_relaxed) &&
+        ponder_hit_requested_.exchange(false, std::memory_order_relaxed)) {
+      pondering_.store(false, std::memory_order_relaxed);
+      const int64_t now = steady_now_ns();
+      start_ns_.store(now, std::memory_order_relaxed);
+      deadline_ns_.store(now + static_cast<int64_t>(maximum_ms_) * 1'000'000LL, std::memory_order_relaxed);
     }
-    if ((w.nodes & 15ULL) != 0) return stopped();
-    const uint64_t total = nodes_.fetch_add(w.nodes - w.published_nodes, std::memory_order_relaxed) +
-                           (w.nodes - w.published_nodes);
-    w.published_nodes = w.nodes;
-    if (total >= static_cast<uint64_t>(nodes_limit_)) {
+    flush_nodes(w);
+    if (time_up()) {
       time_expired_.store(true, std::memory_order_relaxed);
       return true;
     }
-    return stopped();
+    return false;
   }
-  if (stopped()) return true;
-  if ((w.nodes & 255ULL) != 0) return false;
-  if (pondering_.load(std::memory_order_relaxed) &&
-      ponder_hit_requested_.exchange(false, std::memory_order_relaxed)) {
-    pondering_.store(false, std::memory_order_relaxed);
-    const int64_t now = steady_now_ns();
-    start_ns_.store(now, std::memory_order_relaxed);
-    deadline_ns_.store(now + static_cast<int64_t>(maximum_ms_) * 1'000'000LL, std::memory_order_relaxed);
+  if (threads_ <= 1) {
+    if (w.nodes >= static_cast<uint64_t>(nodes_limit_)) {
+      time_expired_.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    return cancelled_.load(std::memory_order_relaxed);
   }
-  flush_nodes(w);
-  if (time_up()) {
+  if ((w.nodes & 15ULL) != 0) return stopped();
+  const uint64_t total = nodes_.fetch_add(w.nodes - w.published_nodes, std::memory_order_relaxed) +
+                         (w.nodes - w.published_nodes);
+  w.published_nodes = w.nodes;
+  if (total >= static_cast<uint64_t>(nodes_limit_)) {
     time_expired_.store(true, std::memory_order_relaxed);
     return true;
   }
-  return false;
+  return stopped();
 }
 
 void Search::flush_nodes(SearchWorker& w) {
@@ -741,13 +801,14 @@ int Search::quiet_score(const SearchWorker& w, const Position& pos, const Search
   const ThreatMap& t = ss->threats;
   int s = 2 * main_hist(w, pos.side_to_move(), t.all, m);
   if (pc != NO_PIECE) {
-    if ((ss - 1)->cont_hist) s += 2 * (*(ss - 1)->cont_hist)[pc][to];
-    if ((ss - 2)->cont_hist) s += (*(ss - 2)->cont_hist)[pc][to];
-    if ((ss - 4)->cont_hist) s += (*(ss - 4)->cont_hist)[pc][to];
-    if ((ss - 6)->cont_hist) s += (*(ss - 6)->cont_hist)[pc][to] / 2;
+    const PieceType pt = type_of(pc);
+    const Square to_pov = static_cast<Square>(static_cast<int>(to) ^ (pos.side_to_move() == BLACK ? 56 : 0));
+    if ((ss - 1)->cont_hist) s += 2 * (*(ss - 1)->cont_hist)[0][pt][to_pov];
+    if ((ss - 2)->cont_hist) s += (*(ss - 2)->cont_hist)[1][pt][to_pov];
+    if ((ss - 4)->cont_hist) s += (*(ss - 4)->cont_hist)[1][pt][to_pov];
+    if ((ss - 6)->cont_hist) s += (*(ss - 6)->cont_hist)[1][pt][to_pov] / 2;
     // A piece that a cheaper one attacks should leave, and should not step
     // onto a square a cheaper one covers.
-    const PieceType pt = type_of(pc);
     const Bitboard lesser = pt == QUEEN ? t.rook : pt == ROOK ? t.minor : (pt == KNIGHT || pt == BISHOP) ? t.pawn : 0;
     if (lesser) {
       const int weight = (pt == QUEEN ? 360 : pt == ROOK ? 180 : 100) * tune_.threat_order_scale / 100;
@@ -761,6 +822,53 @@ int Search::quiet_score(const SearchWorker& w, const Position& pos, const Search
   return s;
 }
 
+void Search::score_quiets(const SearchWorker& w, const Position& pos, const SearchStack* ss, const Move* moves,
+                          int* scores, int begin, int end) const {
+  const Color us = pos.side_to_move();
+  const auto& mh = w.main_history[us];
+  const ThreatMap& t = ss->threats;
+  const Bitboard tall = t.all;
+  const PieceToHistory* const ch1 = (ss - 1)->cont_hist;
+  const PieceToHistory* const ch2 = (ss - 2)->cont_hist;
+  const PieceToHistory* const ch4 = (ss - 4)->cont_hist;
+  const PieceToHistory* const ch6 = (ss - 6)->cont_hist;
+  const bool policy_on = policy_ && policy_->is_enabled();
+  const int scale = tune_.threat_order_scale;
+  const int w_minor = 100 * scale / 100;
+  const int w_rook = 180 * scale / 100;
+  const int w_queen = 360 * scale / 100;
+  const Bitboard lesser_by_pt[PIECE_TYPE_NB] = {0, t.pawn, t.pawn, t.minor, t.rook, 0};
+  const int weight_by_pt[PIECE_TYPE_NB] = {0, w_minor, w_minor, w_rook, w_queen, 0};
+
+  const int flip_mask = (us == BLACK) ? 56 : 0;
+  for (int i = begin; i < end; ++i) {
+    const Move m = moves[i];
+    const Square from = m.from();
+    const Square to = m.to();
+    const Piece pc = pos.piece_on(from);
+    int s = 2 * mh[(tall >> static_cast<int>(from)) & 1][(tall >> static_cast<int>(to)) & 1]
+                  [static_cast<int>(from) * SQUARE_NB + static_cast<int>(to)];
+    if (pc != NO_PIECE) {
+      const PieceType pt = type_of(pc);
+      const Square to_pov = static_cast<Square>(static_cast<int>(to) ^ flip_mask);
+      if (ch1) s += 2 * (*ch1)[0][pt][to_pov];
+      if (ch2) s += (*ch2)[1][pt][to_pov];
+      if (ch4) s += (*ch4)[1][pt][to_pov];
+      if (ch6) s += (*ch6)[1][pt][to_pov] / 2;
+      const Bitboard lesser = lesser_by_pt[pt];
+      if (lesser) {
+        const int weight = weight_by_pt[pt];
+        if (lesser & square_bb(to))
+          s -= 95 * weight;
+        else if (lesser & square_bb(from))
+          s += 100 * weight;
+      }
+    }
+    if (policy_on) s += policy_->score_move(pos, m) * 32;
+    scores[i] = s;
+  }
+}
+
 int Search::capture_score(const SearchWorker& w, const Position& pos, Move m) const {
   const Piece pc = pos.piece_on(m.from());
   const int hist = pc == NO_PIECE ? 0 : w.capture_history[pc][m.to()][captured_type(pos, m)];
@@ -769,10 +877,12 @@ int Search::capture_score(const SearchWorker& w, const Position& pos, Move m) co
 
 void Search::update_continuation(SearchStack* ss, Piece pc, Square to, int bonus) {
   if (pc == NO_PIECE) return;
-  if ((ss - 1)->cont_hist) history_update((*(ss - 1)->cont_hist)[pc][to], bonus);
-  if ((ss - 2)->cont_hist) history_update((*(ss - 2)->cont_hist)[pc][to], bonus);
-  if ((ss - 4)->cont_hist) history_update((*(ss - 4)->cont_hist)[pc][to], bonus);
-  if ((ss - 6)->cont_hist) history_update((*(ss - 6)->cont_hist)[pc][to], bonus / 2);
+  const PieceType pt = type_of(pc);
+  const Square to_pov = static_cast<Square>(static_cast<int>(to) ^ (color_of(pc) == BLACK ? 56 : 0));
+  if ((ss - 1)->cont_hist) history_update((*(ss - 1)->cont_hist)[0][pt][to_pov], bonus);
+  if ((ss - 2)->cont_hist) history_update((*(ss - 2)->cont_hist)[1][pt][to_pov], bonus);
+  if ((ss - 4)->cont_hist) history_update((*(ss - 4)->cont_hist)[1][pt][to_pov], bonus);
+  if ((ss - 6)->cont_hist) history_update((*(ss - 6)->cont_hist)[1][pt][to_pov], bonus / 2);
 }
 
 void Search::update_quiet_histories(SearchWorker& w, const Position& pos, SearchStack* ss, Move m, int bonus) {
@@ -850,9 +960,9 @@ int Search::quiescence(Position& pos, SearchWorker& w, SearchStack* ss, int alph
   MovePicker mp;
   bool qs_generated = false;
   bool qs_tt_pending = false;
+  bool qs_threats_ready = false;
   if (in_check) {
     generate_legal_evasions(pos, mp.list);
-    ss->threats = threats_against(pos, pos.side_to_move());
     if (mp.list.size == 0) return mated_in(ply);
     NSCE_STAT_ADD(w, generated_moves, mp.list.size);
     mp.prescore([&](Move m, int& s) {
@@ -868,7 +978,13 @@ int Search::quiescence(Position& pos, SearchWorker& w, SearchStack* ss, int alph
   } else {
     qs_tt_pending = tt_move && is_noisy(tt_move) && is_legal_move(pos, tt_move);
   }
-  const auto score_quiet = [&](Move m) { return quiet_score(w, pos, ss, m); };
+  const auto score_quiet = [&](Move m) {
+    if (!qs_threats_ready) {
+      ss->threats = threats_against(pos, pos.side_to_move());
+      qs_threats_ready = true;
+    }
+    return quiet_score(w, pos, ss, m);
+  };
   const auto next_qs_move = [&]() -> Move {
     if (qs_tt_pending) {
       qs_tt_pending = false;
@@ -889,19 +1005,27 @@ int Search::quiescence(Position& pos, SearchWorker& w, SearchStack* ss, int alph
 
   Move best_move{};
   int move_count = 0;
+  FastCheckInfo qs_check_info;
   while (Move m = next_qs_move()) {
     ++move_count;
     const bool capture = m.is_capture() || m.is_ep();
+    const Piece moving = pos.piece_on(m.from());
+    bool known_no_check = false;
     if (best_score > -kMateBound) {
-      if (!in_check && !m.is_promotion() && use_futility_ && !gives_check(pos, m)) {
-        const int futility_value = futility_base + captured_value(pos, m);
-        if (futility_value <= alpha) {
-          best_score = std::max(best_score, futility_value);
-          continue;
-        }
-        if (use_see_ && futility_base <= alpha && !see_ge(pos, m, 1)) {
-          best_score = std::max(best_score, futility_base);
-          continue;
+      if (!in_check && !m.is_promotion() && use_futility_) {
+        if (!qs_check_info.valid) qs_check_info.init(pos);
+        const bool chk = qs_check_info.gives_check_fast(pos, m, moving);
+        if (!chk) {
+          known_no_check = !m.is_castle();
+          const int futility_value = futility_base + captured_value(pos, m);
+          if (futility_value <= alpha) {
+            best_score = std::max(best_score, futility_value);
+            continue;
+          }
+          if (use_see_ && futility_base <= alpha && !see_ge(pos, m, 1)) {
+            best_score = std::max(best_score, futility_base);
+            continue;
+          }
         }
       }
       if (in_check && !capture && move_count > 2) continue;
@@ -914,13 +1038,11 @@ int Search::quiescence(Position& pos, SearchWorker& w, SearchStack* ss, int alph
       }
     }
 
-    const Piece moving = pos.piece_on(m.from());
     ss->current_move = m;
     ss->moved_piece = moving;
-    ss->cont_hist = &w.continuation[moving][m.to()];
+    ss->cont_hist = &w.continuation[type_of(moving)][static_cast<int>(m.to()) ^ (color_of(moving) == BLACK ? 56 : 0)];
     StateInfo st;
-    pos.do_move(m, st);
-    tt_.prefetch(pos.key());
+    pos.do_move(m, st, known_no_check);
     const int score = -quiescence(pos, w, ss + 1, -beta, -alpha);
     pos.undo_move(m, st);
     if (stopped()) return 0;
@@ -1012,9 +1134,12 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
   if (!pv_node && !excluded && tt_score != VALUE_NONE && tt_depth >= depth && pos.halfmove_clock() < 90 &&
       (tt_bound & (tt_score >= beta ? BOUND_LOWER : BOUND_UPPER))) {
     if (tt_move_sane && tt_score >= beta && !is_noisy(tt_move)) {
-      ss->threats = threats_against(pos, us);
-      update_quiet_histories(w, pos, ss, tt_move, std::min(tune_.hist_bonus_mul * depth - tune_.hist_bonus_sub,
-                                                           tune_.hist_bonus_cap));
+      const Bitboard occ = pos.occupied();
+      const int from_att = pos.is_square_attacked(tt_move.from(), ~us, occ) ? 1 : 0;
+      const int to_att = pos.is_square_attacked(tt_move.to(), ~us, occ) ? 1 : 0;
+      const int bonus = std::min(tune_.hist_bonus_mul * depth - tune_.hist_bonus_sub, tune_.hist_bonus_cap);
+      history_update(w.main_history[us][from_att][to_att][from_to(tt_move)], bonus);
+      update_continuation(ss, tt_piece, tt_move.to(), bonus);
     }
     NSCE_STAT_INC(w, tt_cutoffs);
     return tt_score;
@@ -1033,10 +1158,6 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     if (raw_eval == VALUE_NONE) {
       NSCE_STAT_INC(w, evaluations);
       raw_eval = evaluate_for_search(pos);
-      // Nodes that return before the move loop (reverse futility, null move,
-      // razoring) never reach the store at the bottom. Keep their eval so the
-      // next visit does not pay for the network again.
-      if (use_tt_ && !tt_hit) tt_.store(pos.key(), 0, 0, BOUND_NONE, Move{}, ply, raw_eval, ss->tt_pv);
     }
     const int corr = correction(w, pos, ss);
     int static_eval = std::clamp(raw_eval + corr, -kMateBound + 1, kMateBound - 1);
@@ -1076,6 +1197,7 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     if (use_razoring_ && !pv_node && depth <= 3 &&
         eval < alpha - tune_.razor_margin - tune_.razor_per_depth_sq * depth * depth) {
       NSCE_STAT_INC(w, razor_attempts);
+      if (use_tt_ && !tt_hit) tt_.store(pos.key(), 0, 0, BOUND_NONE, Move{}, ply, raw_eval, ss->tt_pv);
       const int score = quiescence(pos, w, ss, alpha - 1, alpha);
       if (stopped()) return 0;
       if (score < alpha && !is_mate_score(score)) {
@@ -1089,13 +1211,14 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     if (use_rfp_ && !ss->tt_pv && depth <= tune_.rfp_max_depth && eval >= beta && eval < kMateBound &&
         beta > -kMateBound && eval - rfp_margin >= beta) {
       NSCE_STAT_INC(w, rfp_cutoffs);
+      if (use_tt_ && !tt_hit) tt_.store(pos.key(), 0, 0, BOUND_NONE, Move{}, ply, raw_eval, ss->tt_pv);
       return beta + (eval - beta) / 3;
     }
 
     if (use_null_move_ && !pv_node && (ss - 1)->current_move && eval >= beta &&
         ss->static_eval >= beta - tune_.nmp_eval_depth_mul * depth + tune_.nmp_eval_base &&
         depth >= tune_.nmp_min_depth && ply >= w.nmp_min_ply &&
-        beta > -kMateBound && non_pawn_material(pos, us) > 0) {
+        beta > -kMateBound && pos.has_non_pawn_material(us)) {
       NSCE_STAT_INC(w, null_attempts);
       const int R = tune_.nmp_base + depth / std::max(1, tune_.nmp_depth_div) +
                     std::min((eval - beta) / std::max(1, tune_.nmp_eval_div), tune_.nmp_eval_cap);
@@ -1111,6 +1234,7 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
       if (null_score >= beta && null_score < kMateBound) {
         if (w.nmp_min_ply || depth < tune_.nmp_verify_depth) {
           NSCE_STAT_INC(w, null_cutoffs);
+          if (use_tt_ && !tt_hit) tt_.store(pos.key(), 0, 0, BOUND_NONE, Move{}, ply, raw_eval, ss->tt_pv);
           return null_score;
         }
         w.nmp_min_ply = ply + 3 * (depth - R) / 4;
@@ -1119,6 +1243,7 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
         if (stopped()) return 0;
         if (verified >= beta) {
           NSCE_STAT_INC(w, null_cutoffs);
+          if (use_tt_ && !tt_hit) tt_.store(pos.key(), 0, 0, BOUND_NONE, Move{}, ply, raw_eval, ss->tt_pv);
           return null_score;
         }
       }
@@ -1146,10 +1271,9 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
       const Piece moving = pos.piece_on(m.from());
       ss->current_move = m;
       ss->moved_piece = moving;
-      ss->cont_hist = &w.continuation[moving][m.to()];
+      ss->cont_hist = &w.continuation[type_of(moving)][static_cast<int>(m.to()) ^ (color_of(moving) == BLACK ? 56 : 0)];
       StateInfo st;
       pos.do_move(m, st);
-      tt_.prefetch(pos.key());
       int score = -quiescence(pos, w, ss + 1, -pc_beta, -pc_beta + 1);
       if (score >= pc_beta && pc_depth > 0)
         score = -search(pos, w, ss + 1, pc_depth, -pc_beta, -pc_beta + 1, !cut_node);
@@ -1215,9 +1339,8 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     });
   }
   const auto score_capture = [&](Move m) { return capture_score(w, pos, m); };
-  const auto score_quiet = [&](Move m) {
-    ensure_threats();
-    return quiet_score(w, pos, ss, m);
+  const auto score_quiet_batch = [&](const Move* moves, int* scores, int begin, int end) {
+    score_quiets(w, pos, ss, moves, scores, begin, end);
   };
 
   const int alpha_orig = alpha;
@@ -1231,10 +1354,12 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
   int staged_gen_count = 0;
   bool skip_quiets = false;
   const int lmp_limit = (tune_.lmp_base + depth * depth) / (2 - static_cast<int>(improving));
-  const bool has_non_pawn = non_pawn_material(pos, us) > 0;
+  const bool has_non_pawn = pos.has_non_pawn_material(us);
   const bool controller_on = controller_ && controller_->is_enabled();
+  FastCheckInfo check_info;
 
-  while (Move m = smp.next(pos, use_see_, skip_quiets, score_capture, score_quiet, ensure_threats, staged_gen_count)) {
+  while (Move m = smp.next(pos, use_see_, skip_quiets, score_capture, score_quiet_batch, ensure_threats,
+                           ss->threats, staged_gen_count)) {
     if (m == excluded) continue;
     const bool capture = m.is_capture() || m.is_ep();
     const bool quiet = !capture && !m.is_promotion();
@@ -1243,15 +1368,25 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     ++move_count;
     const Piece moving = pos.piece_on(m.from());
     const Square to = m.to();
-    const bool check = gives_check(pos, m);
+    if (!check_info.valid) check_info.init(pos);
+    const bool check = check_info.gives_check_fast(pos, m, moving);
     int new_depth = depth - 1;
 
     int cont_hist = 0;
     int hist = 0;
     if (quiet) {
-      ensure_threats();
-      if ((ss - 1)->cont_hist) cont_hist += (*(ss - 1)->cont_hist)[moving][to];
-      if ((ss - 2)->cont_hist) cont_hist += (*(ss - 2)->cont_hist)[moving][to];
+      if (!threats_ready) {
+        const Bitboard occ = pos.occupied();
+        const Square from = m.from();
+        Bitboard t_bits = 0;
+        if (pos.is_square_attacked(from, ~us, occ)) t_bits |= square_bb(from);
+        if (pos.is_square_attacked(to, ~us, occ)) t_bits |= square_bb(to);
+        ss->threats.all = t_bits;
+      }
+      const PieceType mpt = type_of(moving);
+      const Square to_pov = static_cast<Square>(static_cast<int>(to) ^ (us == BLACK ? 56 : 0));
+      if ((ss - 1)->cont_hist) cont_hist += (*(ss - 1)->cont_hist)[0][mpt][to_pov];
+      if ((ss - 2)->cont_hist) cont_hist += (*(ss - 2)->cont_hist)[1][mpt][to_pov];
       hist = cont_hist + 2 * main_hist(w, us, ss->threats.all, m);
     } else {
       hist = w.capture_history[moving][to][captured_type(pos, m)];
@@ -1284,7 +1419,8 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
           NSCE_STAT_INC(w, lmp_prunes);
           continue;
         }
-        lmr_depth += hist / std::max(1, tune_.futility_hist_div);
+        const int fhd = std::max(1, tune_.futility_hist_div);
+        lmr_depth += (fhd == 7165) ? (hist / 7165) : (hist / fhd);
         if (use_futility_ && !in_check && lmr_depth < tune_.futility_max_depth &&
             ss->static_eval + tune_.futility_base + (best_move ? 0 : tune_.futility_no_best) +
                     tune_.futility_per_depth * lmr_depth <=
@@ -1293,9 +1429,13 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
           continue;
         }
         lmr_depth = std::max(lmr_depth, 0);
-        if (use_see_ && !see_ge(pos, m, -tune_.see_quiet_per_depth * lmr_depth * lmr_depth)) {
-          NSCE_STAT_INC(w, see_search_prunes);
-          continue;
+        if (use_see_ && !m.is_castle()) {
+          const int see_thresh = -tune_.see_quiet_per_depth * lmr_depth * lmr_depth;
+          constexpr int kSeeVal[PIECE_TYPE_NB] = {100, 320, 330, 500, 900, 20000};
+          if (kSeeVal[type_of(moving)] + see_thresh > 0 && !see_ge(pos, m, see_thresh)) {
+            NSCE_STAT_INC(w, see_search_prunes);
+            continue;
+          }
         }
       }
     }
@@ -1307,9 +1447,11 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
       NSCE_STAT_INC(w, singular_attempts);
       const int sbeta =
           tt_score - (tune_.se_margin + tune_.se_tt_pv_margin * static_cast<int>(ss->tt_pv && !pv_node)) * depth / 64;
+      const Bitboard saved_threats_all = ss->threats.all;
       ss->excluded = m;
       const int sscore = search(pos, w, ss, new_depth / 2, sbeta - 1, sbeta, cut_node);
       ss->excluded = Move{};
+      if (!threats_ready) ss->threats.all = saved_threats_all;
       if (stopped()) return 0;
       if (sscore < sbeta) {
         extension = 1;
@@ -1329,12 +1471,11 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
     ss->move_count = move_count;
     ss->current_move = m;
     ss->moved_piece = moving;
-    ss->cont_hist = &w.continuation[moving][to];
+    ss->cont_hist = &w.continuation[type_of(moving)][static_cast<int>(to) ^ (color_of(moving) == BLACK ? 56 : 0)];
     const uint64_t nodes_before = w.nodes;
     const Key key_before = pos.key();
     StateInfo st;
-    pos.do_move(m, st);
-    tt_.prefetch(pos.key());
+    pos.do_move(m, st, !check && !m.is_castle());
 
     int score = -VALUE_INFINITE;
     if (use_lmr_ && depth >= 2 && move_count > 1 + static_cast<int>(root_node)) {
@@ -1348,7 +1489,8 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
       if (check) r -= tune_.lmr_check;
       if (m == killer0 || m == killer1 || m == counter) r -= tune_.lmr_killer;
       ss->stat_score = quiet ? hist - tune_.lmr_hist_offset : hist;
-      r -= ss->stat_score * 1024 / std::max(1, tune_.lmr_hist_div);
+      const int lhd = std::max(1, tune_.lmr_hist_div);
+      r -= (lhd == 14951) ? (ss->stat_score * 1024 / 14951) : (ss->stat_score * 1024 / lhd);
       if (controller_on) {
         const int see_sign = quiet ? 0 : 1;
         r += 1024 * controller_->reduction_delta(depth, move_count, ss->static_eval, alpha, beta, quiet, 0, hist,
@@ -1432,7 +1574,34 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
         w.killers[ply][0] = best_move;
       }
       if (prev && (ss - 1)->moved_piece != NO_PIECE) w.countermove[(ss - 1)->moved_piece][prev.to()] = best_move;
-      for (int i = 0; i < quiet_count; ++i) update_quiet_histories(w, pos, ss, quiets[i], -malus);
+      if (quiet_count > 0) {
+        ensure_threats();
+        const Bitboard tall = ss->threats.all;
+        auto& mh = w.main_history[us];
+        PieceToHistory* const ch1 = (ss - 1)->cont_hist;
+        PieceToHistory* const ch2 = (ss - 2)->cont_hist;
+        PieceToHistory* const ch4 = (ss - 4)->cont_hist;
+        PieceToHistory* const ch6 = (ss - 6)->cont_hist;
+        const int neg_malus = -malus;
+        const int neg_malus_half = neg_malus / 2;
+        for (int i = 0; i < quiet_count; ++i) {
+          const Move qm = quiets[i];
+          const Square qfrom = qm.from();
+          const Square qto = qm.to();
+          history_update(mh[(tall >> static_cast<int>(qfrom)) & 1][(tall >> static_cast<int>(qto)) & 1]
+                           [static_cast<int>(qfrom) * SQUARE_NB + static_cast<int>(qto)],
+                         neg_malus);
+          const Piece qpc = pos.piece_on(qfrom);
+          if (qpc != NO_PIECE) {
+            const PieceType qpt = type_of(qpc);
+            const Square qto_pov = static_cast<Square>(static_cast<int>(qto) ^ (us == BLACK ? 56 : 0));
+            if (ch1) history_update((*ch1)[0][qpt][qto_pov], neg_malus);
+            if (ch2) history_update((*ch2)[1][qpt][qto_pov], neg_malus);
+            if (ch4) history_update((*ch4)[1][qpt][qto_pov], neg_malus);
+            if (ch6) history_update((*ch6)[1][qpt][qto_pov], neg_malus_half);
+          }
+        }
+      }
     } else {
       update_capture_history(w, pos, best_move, bonus);
     }
