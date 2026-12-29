@@ -455,7 +455,7 @@ inline void sub_add_many_i8(int16_t* dst, const int16_t* src, const int8_t* cons
 // king shield) simply pushes its removed/added int8_t* row pointers here and
 // updates the shared FT accumulator in a single fused memory pass.
 struct RowListsI8 {
-  static constexpr int kMaxRows = 64;
+  static constexpr int kMaxRows = 96;
   const int8_t* sub[kMaxRows];
   const int8_t* add[kMaxRows];
   const int16_t* psqt_sub[kMaxRows];
@@ -626,6 +626,106 @@ inline void pp3_emit_diff(Color p, int mirror, const std::array<Bitboard, 2>& pr
       if (f >= 0) on_add(f);
     }
     cur_opp |= (1ULL << sq);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.4: Explicit Pawn Structure (384 features, offsets 1536..1919) and
+// King Shield / Pawn Storm (72 features, offsets 1920..1991).
+constexpr Bitboard kFileA = 0x0101010101010101ULL;
+
+inline Bitboard rel_file_bb(int f) { return kFileA << f; }
+inline Bitboard rel_adj_files(int f) {
+  return (f > 0 ? (kFileA << (f - 1)) : 0ULL) | (f < 7 ? (kFileA << (f + 1)) : 0ULL);
+}
+inline Bitboard rel_ranks_above(int r) { return r < 7 ? (~0ULL << (8 * (r + 1))) : 0ULL; }
+inline Bitboard rel_ranks_below(int r) { return r > 0 ? ((1ULL << (8 * r)) - 1ULL) : 0ULL; }
+
+inline std::array<Bitboard, 8> pstruct_masks(Bitboard own, Bitboard opp) {
+  std::array<Bitboard, 8> m{};
+  for (Bitboard b = own; b;) {
+    const int sq = static_cast<int>(pop_lsb(b));
+    const int f = sq & 7;
+    const int r = sq >> 3;
+    const Bitboard bit = 1ULL << sq;
+    const Bitboard fbb = rel_file_bb(f);
+    const Bitboard adj = rel_adj_files(f);
+    if ((opp & (fbb | adj) & rel_ranks_above(r)) == 0) m[0] |= bit;  // own passed
+    if ((own & adj) == 0) m[1] |= bit;                              // own isolated
+    if ((own & fbb & ~bit) != 0) m[2] |= bit;                       // own doubled
+    if ((own & adj & ((0xFFULL << (8 * r)) | (0xFFULL << (8 * (r - 1))))) != 0) m[3] |= bit;  // own connected
+  }
+  for (Bitboard b = opp; b;) {
+    const int sq = static_cast<int>(pop_lsb(b));
+    const int f = sq & 7;
+    const int r = sq >> 3;
+    const Bitboard bit = 1ULL << sq;
+    const Bitboard fbb = rel_file_bb(f);
+    const Bitboard adj = rel_adj_files(f);
+    if ((own & (fbb | adj) & rel_ranks_below(r)) == 0) m[4] |= bit;  // opp passed
+    if ((opp & adj) == 0) m[5] |= bit;                              // opp isolated
+    if ((opp & fbb & ~bit) != 0) m[6] |= bit;                       // opp doubled
+    if ((opp & adj & ((0xFFULL << (8 * r)) | (0xFFULL << (8 * (r + 1))))) != 0) m[7] |= bit;  // opp connected
+  }
+  return m;
+}
+
+template <typename OnSub, typename OnAdd>
+inline void pstruct_emit_diff(Color p, int mirror, const std::array<Bitboard, 2>& prev_pawns,
+                              const std::array<Bitboard, 2>& curr_pawns, OnSub&& on_sub, OnAdd&& on_add) {
+  const auto pm = pstruct_masks(pp3_rel_bb(prev_pawns[p], p, mirror), pp3_rel_bb(prev_pawns[~p], p, mirror));
+  const auto cm = pstruct_masks(pp3_rel_bb(curr_pawns[p], p, mirror), pp3_rel_bb(curr_pawns[~p], p, mirror));
+  for (int k = 0; k < 8; ++k) {
+    const int base = NnueNet::kPer2PP3Features + k * 48;
+    Bitboard rem = pm[k] & ~cm[k];
+    Bitboard add = cm[k] & ~pm[k];
+    while (rem) on_sub(base + (static_cast<int>(pop_lsb(rem)) - 8));
+    while (add) on_add(base + (static_cast<int>(pop_lsb(add)) - 8));
+  }
+}
+
+inline std::array<uint64_t, 2> kshield_side_masks(Color side, uint8_t king_sq,
+                                                  const std::array<Bitboard, 2>& pawns) {
+  std::array<uint64_t, 2> m{0ULL, 0ULL};
+  if (king_sq >= 64) return m;
+  const int oriented = side == WHITE ? static_cast<int>(king_sq) : (static_cast<int>(king_sq) ^ 56);
+  const int flip = (oriented & 7) > 3 ? 7 : 0;
+  const int ksq_rel = oriented ^ flip;
+  const int kf = ksq_rel & 7;
+  const int kr = ksq_rel >> 3;
+  if (kr > 2 || kf > 3) return m;
+  const Bitboard own = pp3_rel_bb(pawns[side], side, flip);
+  const Bitboard opp = pp3_rel_bb(pawns[~side], side, flip);
+  for (int df = -1; df <= 1; ++df) {
+    const int f = kf + df;
+    if (f < 0 || f > 7) continue;
+    for (int dr = 1; dr <= 3; ++dr) {
+      const int sq = (kr + dr) * 8 + f;
+      const int slot = kf * 9 + (df + 1) * 3 + (dr - 1);
+      if ((own >> sq) & 1ULL) m[0] |= (1ULL << slot);
+      if ((opp >> sq) & 1ULL) m[1] |= (1ULL << slot);
+    }
+  }
+  return m;
+}
+
+template <typename OnSub, typename OnAdd>
+inline void kshield_emit_diff(Color p, const std::array<uint8_t, 2>& prev_ksq, const std::array<Bitboard, 2>& prev_pawns,
+                              const std::array<uint8_t, 2>& curr_ksq, const std::array<Bitboard, 2>& curr_pawns,
+                              OnSub&& on_sub, OnAdd&& on_add) {
+  const int ks_base = NnueNet::kPer2PP3Features + NnueNet::kPer2PawnStructFeatures;
+  const Color sides[2] = {p, ~p};
+  for (int s = 0; s < 2; ++s) {
+    const Color side = sides[s];
+    const auto pm = kshield_side_masks(side, prev_ksq[side], prev_pawns);
+    const auto cm = kshield_side_masks(side, curr_ksq[side], curr_pawns);
+    for (int k = 0; k < 2; ++k) {
+      const int base = ks_base + s * 72 + k * 36;
+      uint64_t rem = pm[k] & ~cm[k];
+      uint64_t add = cm[k] & ~pm[k];
+      while (rem) on_sub(base + static_cast<int>(pop_lsb(rem)));
+      while (add) on_add(base + static_cast<int>(pop_lsb(add)));
+    }
   }
 }
 
@@ -1016,10 +1116,11 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   if (!in.read(h, sizeof(h)) || !in.read(layout.data(), 32)) return false;
   const int version = h[0], arch = h[1], ft = h[2], in_buckets = h[3], out_buckets = h[4];
   const int l2 = h[5], l3 = h[6], qa = h[7], qb = h[8], scale = h[9], shift = h[10];
-  if ((version < 1 || version > 5) || (arch < 0 || arch > 4)) return false;
+  if ((version < 1 || version > 6) || (arch < 0 || arch > 5)) return false;
   if (version == 3 && arch != 2) return false;
   if (version == 4 && arch != 3) return false;
   if (version == 5 && arch != 4) return false;
+  if (version == 6 && arch != 5) return false;
   if (version < 3 && arch >= 2) return false;
   if (ft < 64 || ft > NnueNet::kPer2MaxFt || ft % 64 != 0) return false;
   if (in_buckets < 1 || in_buckets > NnueNet::kPer2MaxInBuckets) return false;
@@ -1035,7 +1136,10 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   const bool is_v3 = version == 3;
   const bool is_v4 = version == 4;
   const bool is_v5 = version == 5;
-  const bool has_v3_head = is_v3 || is_v4 || is_v5;
+  const bool is_v6 = version == 6;
+  const bool has_v3_head = is_v3 || is_v4 || is_v5 || is_v6;
+  const bool has_pp3 = is_v5 || is_v6;
+  const int extra_feats = is_v6 ? NnueNet::kPer2V6ExtraFeatures : (is_v5 ? NnueNet::kPer2PP3Features : 0);
   const bool i8_w0 = version >= 2;
   const bool layered = arch >= 1;
   const int l2_in = has_v3_head ? NnueNet::kPer2L2V3In : kL2;
@@ -1066,14 +1170,14 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
       is_v4 ? (static_cast<uint64_t>(NnueNet::kFeatures) * ftu +
                static_cast<uint64_t>(in_buckets) * NnueNet::kFeatures * static_cast<uint64_t>(v4_rank) +
                ftu * static_cast<uint64_t>(v4_rank))
-            : ((((is_v3 || is_v5) && in_buckets > 1) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets)) *
+            : ((((is_v3 || is_v5 || is_v6) && in_buckets > 1) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets)) *
                NnueNet::kFeatures * ftu * (i8_w0 ? 1 : 2));
-  const uint64_t pp3_bytes = is_v5 ? static_cast<uint64_t>(NnueNet::kPer2PP3Features) * ftu : 0ULL;
+  const uint64_t pp3_bytes = static_cast<uint64_t>(extra_feats) * ftu;
   const uint64_t psqt_blocks =
       (has_v3_head && (is_v4 || in_buckets > 1)) ? static_cast<uint64_t>(in_buckets + 1) : static_cast<uint64_t>(in_buckets);
   const uint64_t psqt_bytes =
       has_v3_head
-          ? (psqt_blocks * NnueNet::kFeatures + (is_v5 ? static_cast<uint64_t>(NnueNet::kPer2PP3Features) : 0ULL)) *
+          ? (psqt_blocks * NnueNet::kFeatures + static_cast<uint64_t>(extra_feats)) *
                 obu * 2
           : 0;
   uint64_t expected_body = sizeof(h) + 32 + (is_v4 ? 12ULL : 0ULL) + w0_bytes + pp3_bytes + ftu * 2 + psqt_bytes;
@@ -1089,7 +1193,8 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   next.per2_layered = layered;
   next.per2_v3 = has_v3_head;
   next.per2_has_psqt = has_v3_head;
-  next.per2_has_pp3 = is_v5;
+  next.per2_has_pp3 = has_pp3;
+  next.per2_has_psk = is_v6;
   next.per2_i8 = i8_w0;
   next.per1_ft = ft;
   next.per1_qa = qa;
@@ -1127,7 +1232,7 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
         }
       }
     }
-  } else if ((is_v3 || is_v5) && in_buckets > 1) {
+  } else if ((is_v3 || is_v5 || is_v6) && in_buckets > 1) {
     const std::size_t base_count = static_cast<std::size_t>(NnueNet::kFeatures) * ft;
     std::vector<int8_t> w0_base;
     std::vector<int8_t> w0_delta;
@@ -1145,8 +1250,8 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   } else {
     if (!in.read_vec(next.per2_w0, w0_count)) return false;
   }
-  if (is_v5) {
-    if (!in.read_vec(next.per2_pp3_w0, static_cast<std::size_t>(NnueNet::kPer2PP3Features) * ft)) return false;
+  if (has_pp3) {
+    if (!in.read_vec(next.per2_pp3_w0, static_cast<std::size_t>(extra_feats) * ft)) return false;
   }
   if (!in.read(next.per1_b0.data(), static_cast<std::size_t>(ft) * 2)) return false;
   if (has_v3_head) {
@@ -1167,8 +1272,8 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
     } else {
       if (!in.read_vec(next.per2_psqt, psqt_count)) return false;
     }
-    if (is_v5) {
-      if (!in.read_vec(next.per2_pp3_psqt, static_cast<std::size_t>(NnueNet::kPer2PP3Features) * static_cast<std::size_t>(out_buckets)))
+    if (has_pp3) {
+      if (!in.read_vec(next.per2_pp3_psqt, static_cast<std::size_t>(extra_feats) * static_cast<std::size_t>(out_buckets)))
         return false;
     }
   }
@@ -1221,6 +1326,7 @@ void Nnue::per2_set_king(NnueAccumulator& acc, Color perspective, Square king) c
   const int oriented = perspective == WHITE ? static_cast<int>(king) : (static_cast<int>(king) ^ 56);
   acc.king_bucket[perspective] = net_.per2_bucket[oriented];
   acc.mirror[perspective] = static_cast<uint8_t>(per2_mirror(perspective, king));
+  acc.king_sq[perspective] = static_cast<uint8_t>(king);
 }
 
 void Nnue::per2_add(NnueAccumulator& acc, Piece pc, Square sq) const {
@@ -1334,6 +1440,10 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
     const int8_t* w0 = net_.per2_w0_i8.data();
     const int16_t* psqt = net_.per2_has_psqt ? net_.per2_psqt.data() : nullptr;
     const std::array<Bitboard, 2> prev_pawns = {seen[W_PAWN], seen[B_PAWN]};
+    const std::array<uint8_t, 2> prev_ksq = {
+        seen[W_KING] ? static_cast<uint8_t>(lsb(seen[W_KING])) : static_cast<uint8_t>(64),
+        seen[B_KING] ? static_cast<uint8_t>(lsb(seen[B_KING])) : static_cast<uint8_t>(64),
+    };
     for (int c = WHITE; c <= BLACK; ++c) {
       for (int pt = PAWN; pt <= KING; ++pt) {
         const Piece pc = make_piece(static_cast<Color>(c), static_cast<PieceType>(pt));
@@ -1363,21 +1473,31 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
     }
     if (net_.per2_has_pp3) {
       const std::array<Bitboard, 2> curr_pawns = {pos.pieces(WHITE, PAWN), pos.pieces(BLACK, PAWN)};
-      if (prev_pawns[WHITE] != curr_pawns[WHITE] || prev_pawns[BLACK] != curr_pawns[BLACK]) {
-        const int8_t* pp3 = net_.per2_pp3_w0.data();
-        const int16_t* pp3_psqt = net_.per2_pp3_psqt.data();
-        pp3_emit_diff(
-            perspective, mirror, prev_pawns, curr_pawns,
-            [&](int f) {
-              sub_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
-              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
-              for (int k = 0; k < ob; ++k) psqt_entry[k] -= pcol[k];
-            },
-            [&](int f) {
-              add_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
-              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
-              for (int k = 0; k < ob; ++k) psqt_entry[k] += pcol[k];
-            });
+      const bool pawns_changed = (prev_pawns[WHITE] != curr_pawns[WHITE] || prev_pawns[BLACK] != curr_pawns[BLACK]);
+      const int8_t* pp3 = net_.per2_pp3_w0.data();
+      const int16_t* pp3_psqt = net_.per2_pp3_psqt.data();
+      auto sub_extra = [&](int f) {
+        sub_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
+        const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
+        for (int k = 0; k < ob; ++k) psqt_entry[k] -= pcol[k];
+      };
+      auto add_extra = [&](int f) {
+        add_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
+        const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
+        for (int k = 0; k < ob; ++k) psqt_entry[k] += pcol[k];
+      };
+      if (pawns_changed) {
+        pp3_emit_diff(perspective, mirror, prev_pawns, curr_pawns, sub_extra, add_extra);
+        if (net_.per2_has_psk) {
+          pstruct_emit_diff(perspective, mirror, prev_pawns, curr_pawns, sub_extra, add_extra);
+        }
+      }
+      if (net_.per2_has_psk) {
+        const std::array<uint8_t, 2> curr_ksq = {static_cast<uint8_t>(pos.king_square(WHITE)),
+                                                 static_cast<uint8_t>(pos.king_square(BLACK))};
+        if (pawns_changed || prev_ksq[WHITE] != curr_ksq[WHITE] || prev_ksq[BLACK] != curr_ksq[BLACK]) {
+          kshield_emit_diff(perspective, prev_ksq, prev_pawns, curr_ksq, curr_pawns, sub_extra, add_extra);
+        }
       }
     }
   } else {
@@ -1409,6 +1529,8 @@ void Nnue::per2_refresh(const Position& pos, NnueAccumulator& acc) const {
   acc.piece_count = static_cast<uint8_t>(popcount(pos.occupied()));
   acc.pawns[WHITE] = pos.pieces(WHITE, PAWN);
   acc.pawns[BLACK] = pos.pieces(BLACK, PAWN);
+  acc.king_sq[WHITE] = static_cast<uint8_t>(pos.king_square(WHITE));
+  acc.king_sq[BLACK] = static_cast<uint8_t>(pos.king_square(BLACK));
   acc.has_queens = pos.pieces(QUEEN) != 0 ? 1 : 0;
   per2_refresh_perspective(pos, acc, WHITE);
   per2_refresh_perspective(pos, acc, BLACK);
@@ -1475,14 +1597,25 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
           const int f = feat(d.add_pc[j], d.add_sq[j]);
           rows.push_add(col(f), pcol(f));
         }
-        if (net_.per2_has_pp3 && (stack[i - 1].acc.pawns[WHITE] != stack[i].acc.pawns[WHITE] ||
-                                  stack[i - 1].acc.pawns[BLACK] != stack[i].acc.pawns[BLACK])) {
+        if (net_.per2_has_pp3) {
+          const bool pawns_changed = (stack[i - 1].acc.pawns[WHITE] != stack[i].acc.pawns[WHITE] ||
+                                      stack[i - 1].acc.pawns[BLACK] != stack[i].acc.pawns[BLACK]);
+          const bool king_changed = (stack[i - 1].acc.king_sq[WHITE] != stack[i].acc.king_sq[WHITE] ||
+                                     stack[i - 1].acc.king_sq[BLACK] != stack[i].acc.king_sq[BLACK]);
           const int8_t* pp3 = net_.per2_pp3_w0.data();
           const int16_t* pp3_psqt = net_.per2_pp3_psqt.data();
-          pp3_emit_diff(
-              p, mirror, stack[i - 1].acc.pawns, stack[i].acc.pawns,
-              [&](int f) { rows.push_sub(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); },
-              [&](int f) { rows.push_add(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); });
+          auto push_s = [&](int f) { rows.push_sub(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); };
+          auto push_a = [&](int f) { rows.push_add(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); };
+          if (pawns_changed) {
+            pp3_emit_diff(p, mirror, stack[i - 1].acc.pawns, stack[i].acc.pawns, push_s, push_a);
+            if (net_.per2_has_psk) {
+              pstruct_emit_diff(p, mirror, stack[i - 1].acc.pawns, stack[i].acc.pawns, push_s, push_a);
+            }
+          }
+          if (net_.per2_has_psk && (pawns_changed || king_changed)) {
+            kshield_emit_diff(p, stack[i - 1].acc.king_sq, stack[i - 1].acc.pawns,
+                              stack[i].acc.king_sq, stack[i].acc.pawns, push_s, push_a);
+          }
         }
         apply_row_lists_i8(dst, src, rows, ft);
         if (psqt) {

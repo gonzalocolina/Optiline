@@ -53,6 +53,9 @@ struct NnueNet {
   static constexpr int kPer2MaxInBuckets = 32;
   static constexpr int kPer2MaxOutBuckets = 32;
   static constexpr int kPer2PP3Features = 1536;
+  static constexpr int kPer2PawnStructFeatures = 384;
+  static constexpr int kPer2KingShieldFeatures = 144;
+  static constexpr int kPer2V6ExtraFeatures = kPer2PP3Features + kPer2PawnStructFeatures + kPer2KingShieldFeatures;
   static constexpr int kPer2L2 = 16;
   static constexpr int kPer2L2V3In = 30;  // 15 SCReLU + 15 CReLU (l1[15] is linear skip)
   static constexpr int kPer2L3 = 32;
@@ -115,6 +118,7 @@ struct NnueNet {
   bool per2_v3 = false;
   bool per2_has_psqt = false;
   bool per2_has_pp3 = false;
+  bool per2_has_psk = false;
   bool per2_i8 = false;
   int per2_in_buckets = 1;
   int per2_pair_shift = 0;
@@ -161,6 +165,7 @@ struct NnueAccumulator {
   alignas(32) std::array<std::array<int32_t, NnueNet::kPer2MaxOutBuckets>, 2> psqt{};
   std::array<uint8_t, 2> king_bucket{};
   std::array<uint8_t, 2> mirror{};
+  std::array<uint8_t, 2> king_sq{};
   std::array<Bitboard, 2> pawns{};
   uint8_t piece_count = 0;
   uint8_t has_queens = 0;

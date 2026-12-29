@@ -595,6 +595,8 @@ void Position::do_move(Move m, StateInfo& st, bool known_no_check) {
       cur.acc.mirror = prev.acc.mirror;
       cur.acc.pawns[WHITE] = pieces(WHITE, PAWN);
       cur.acc.pawns[BLACK] = pieces(BLACK, PAWN);
+      cur.acc.king_sq[WHITE] = static_cast<uint8_t>(king_square(WHITE));
+      cur.acc.king_sq[BLACK] = static_cast<uint8_t>(king_square(BLACK));
       cur.acc.has_queens = pieces(QUEEN) != 0 ? 1 : 0;
       if (type_of(pc) == KING) {
         const int oriented = us == WHITE ? static_cast<int>(to) : (static_cast<int>(to) ^ 56);

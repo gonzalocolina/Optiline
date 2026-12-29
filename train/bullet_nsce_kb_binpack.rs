@@ -42,6 +42,9 @@ use std::path::{Path, PathBuf};
 const OUTPUT_BUCKETS_8: usize = 8;
 const OUTPUT_BUCKETS_32: usize = 32;
 const PP3_FEATURES: usize = 1536;
+const PAWN_STRUCT_FEATURES: usize = 384;
+const KING_SHIELD_FEATURES: usize = 144;
+const V6_EXTRA_FEATURES: usize = PP3_FEATURES + PAWN_STRUCT_FEATURES + KING_SHIELD_FEATURES;
 const L2: usize = 16;
 const L2_V3_IN: usize = 30;
 const L3: usize = 32;
@@ -111,16 +114,17 @@ struct ChessBucketsMirroredPP3 {
     buckets: [usize; 64],
     num_buckets: usize,
     use_pp3: bool,
+    use_psk: bool,
 }
 
 impl ChessBucketsMirroredPP3 {
-    fn new(layout_32: [usize; 32], use_pp3: bool) -> Self {
+    fn new(layout_32: [usize; 32], use_pp3: bool, use_psk: bool) -> Self {
         let num_buckets = get_num_buckets(&layout_32);
         let mut expanded = [0; 64];
         for (idx, elem) in expanded.iter_mut().enumerate() {
             *elem = layout_32[(idx / 8) * 4 + [0, 1, 2, 3, 3, 2, 1, 0][idx % 8]];
         }
-        Self { buckets: expanded, num_buckets, use_pp3 }
+        Self { buckets: expanded, num_buckets, use_pp3, use_psk }
     }
 }
 
@@ -128,11 +132,24 @@ impl SparseInputType for ChessBucketsMirroredPP3 {
     type RequiredDataType = ChessBoard;
 
     fn num_inputs(&self) -> usize {
-        768 * self.num_buckets + if self.use_pp3 { PP3_FEATURES } else { 0 }
+        768 * self.num_buckets
+            + if self.use_psk {
+                V6_EXTRA_FEATURES
+            } else if self.use_pp3 {
+                PP3_FEATURES
+            } else {
+                0
+            }
     }
 
     fn max_active(&self) -> usize {
-        if self.use_pp3 { 96 } else { 32 }
+        if self.use_psk {
+            160
+        } else if self.use_pp3 {
+            96
+        } else {
+            32
+        }
     }
 
     fn map_features<F: FnMut(usize, usize)>(&self, pos: &Self::RequiredDataType, mut f: F) {
@@ -190,10 +207,110 @@ impl SparseInputType for ChessBucketsMirroredPP3 {
                 }
             }
         }
+        if !self.use_psk {
+            return;
+        }
+        // Phase 2.4: Explicit Pawn Structure (384) + Symmetric King Shield / Pawn Storm (144).
+        const FILE_A: u64 = 0x0101_0101_0101_0101;
+        let file_bb = |fl: usize| FILE_A << fl;
+        let adj_files = |fl: usize| {
+            (if fl > 0 { FILE_A << (fl - 1) } else { 0 }) | (if fl < 7 { FILE_A << (fl + 1) } else { 0 })
+        };
+        let ranks_above = |rk: usize| if rk < 7 { !0u64 << (8 * (rk + 1)) } else { 0 };
+        let ranks_below = |rk: usize| if rk > 0 { (1u64 << (8 * rk)) - 1 } else { 0 };
+
+        let mut s_own_bb = 0u64;
+        let mut s_opp_bb = 0u64;
+        let mut n_own_bb = 0u64;
+        let mut n_opp_bb = 0u64;
+        for &a in &own_pawns[..n_own] {
+            s_own_bb |= 1u64 << (a ^ stm_flip);
+            n_opp_bb |= 1u64 << ((a ^ 56) ^ ntm_flip);
+        }
+        for &b in &opp_pawns[..n_opp] {
+            s_opp_bb |= 1u64 << (b ^ stm_flip);
+            n_own_bb |= 1u64 << ((b ^ 56) ^ ntm_flip);
+        }
+
+        let ps_base = pp3_base + PP3_FEATURES;
+        for &a in &own_pawns[..n_own] {
+            let s = a ^ stm_flip;
+            let ns = (a ^ 56) ^ ntm_flip;
+            let fl = s & 7;
+            let rk = s >> 3;
+            let fbb = file_bb(fl);
+            let adj = adj_files(fl);
+            let s_idx = s - 8;
+            let n_idx = ns - 8;
+            if (s_opp_bb & (fbb | adj) & ranks_above(rk)) == 0 {
+                f(ps_base + s_idx, ps_base + 192 + n_idx);
+            }
+            if (s_own_bb & adj) == 0 {
+                f(ps_base + 48 + s_idx, ps_base + 240 + n_idx);
+            }
+            if (s_own_bb & fbb & !(1u64 << s)) != 0 {
+                f(ps_base + 96 + s_idx, ps_base + 288 + n_idx);
+            }
+            if (s_own_bb & adj & ((0xFFu64 << (8 * rk)) | (0xFFu64 << (8 * (rk - 1))))) != 0 {
+                f(ps_base + 144 + s_idx, ps_base + 336 + n_idx);
+            }
+        }
+        for &b in &opp_pawns[..n_opp] {
+            let s = b ^ stm_flip;
+            let ns = (b ^ 56) ^ ntm_flip;
+            let fl = s & 7;
+            let rk = s >> 3;
+            let fbb = file_bb(fl);
+            let adj = adj_files(fl);
+            let s_idx = s - 8;
+            let n_idx = ns - 8;
+            if (s_own_bb & (fbb | adj) & ranks_below(rk)) == 0 {
+                f(ps_base + 192 + s_idx, ps_base + n_idx);
+            }
+            if (s_opp_bb & adj) == 0 {
+                f(ps_base + 240 + s_idx, ps_base + 48 + n_idx);
+            }
+            if (s_opp_bb & fbb & !(1u64 << s)) != 0 {
+                f(ps_base + 288 + s_idx, ps_base + 96 + n_idx);
+            }
+            if (s_opp_bb & adj & ((0xFFu64 << (8 * rk)) | (0xFFu64 << (8 * (rk + 1))))) != 0 {
+                f(ps_base + 336 + s_idx, ps_base + 144 + n_idx);
+            }
+        }
+
+        let ks_base = ps_base + PAWN_STRUCT_FEATURES;
+        let sides = [
+            (usize::from(pos.our_ksq()) ^ stm_flip, s_own_bb, s_opp_bb, 0usize, 72usize),
+            (usize::from(pos.opp_ksq()) ^ ntm_flip, n_own_bb, n_opp_bb, 72usize, 0usize),
+        ];
+        for (k_rel, own_bb, opp_bb, stm_off, ntm_off) in sides {
+            let kf = k_rel & 7;
+            let kr = k_rel >> 3;
+            if kr <= 2 && kf <= 3 {
+                for df in -1i32..=1 {
+                    let fl = kf as i32 + df;
+                    if !(0..=7).contains(&fl) {
+                        continue;
+                    }
+                    for dr in 1usize..=3 {
+                        let sq = (kr + dr) * 8 + fl as usize;
+                        let slot = kf * 9 + (df + 1) as usize * 3 + (dr - 1);
+                        if ((own_bb >> sq) & 1) != 0 {
+                            f(ks_base + stm_off + slot, ks_base + ntm_off + slot);
+                        }
+                        if ((opp_bb >> sq) & 1) != 0 {
+                            f(ks_base + stm_off + 36 + slot, ks_base + ntm_off + 36 + slot);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn shorthand(&self) -> String {
-        if self.use_pp3 {
+        if self.use_psk {
+            format!("768x{}hm+pp3+psk", self.num_buckets)
+        } else if self.use_pp3 {
             format!("768x{}hm+pp3", self.num_buckets)
         } else {
             format!("768x{}hm", self.num_buckets)
@@ -201,7 +318,9 @@ impl SparseInputType for ChessBucketsMirroredPP3 {
     }
 
     fn description(&self) -> String {
-        if self.use_pp3 {
+        if self.use_psk {
+            "King-bucketed mirrored HalfKA + PP_3Wide + PawnStruct + KingShield".to_string()
+        } else if self.use_pp3 {
             "King-bucketed mirrored HalfKA + 1536 PP_3Wide pawn pairs".to_string()
         } else {
             "Horizontally mirrored, king bucketed psqt chess inputs".to_string()
@@ -405,7 +524,9 @@ fn header(
     layout: &[usize; 32],
     rank: usize,
 ) -> Vec<u8> {
-    let magic: &[u8] = if arch == 4 {
+    let magic: &[u8] = if arch == 5 {
+        b"NSCEQB06"
+    } else if arch == 4 {
         b"NSCEQB05"
     } else if arch == 3 {
         b"NSCEQB04"
@@ -451,8 +572,9 @@ fn run_training<OB: OutputBuckets<ChessBoard>>() {
         "layered_v3" => 2,
         "layered_v4" => 3,
         "layered_v5" => 4,
+        "layered_v6" => 5,
         other => {
-            eprintln!("NSCE_ARCH={other}: use layered, layered_v3, layered_v4, layered_v5 or simple");
+            eprintln!("NSCE_ARCH={other}: use layered, layered_v3, layered_v4, layered_v5, layered_v6 or simple");
             std::process::exit(1);
         }
     };
@@ -460,6 +582,9 @@ fn run_training<OB: OutputBuckets<ChessBoard>>() {
     let is_v3 = arch_id == 2;
     let is_v4 = arch_id == 3;
     let is_v5 = arch_id == 4;
+    let is_v6 = arch_id == 5;
+    let has_pp3 = is_v5 || is_v6;
+    let extra_feats = if is_v6 { V6_EXTRA_FEATURES } else if is_v5 { PP3_FEATURES } else { 0 };
     let rank = env_usize("NSCE_RANK", 32);
     if is_v4 && (rank == 0 || rank > 128) {
         eprintln!("NSCE_RANK={rank}: layered_v4 requires 1..=128");
@@ -535,9 +660,9 @@ fn run_training<OB: OutputBuckets<ChessBoard>>() {
         SavedFormat::id("l0w").round().quantise::<i16>(255)
     };
     let head = SavedFormat::custom(header(w0_bits, arch_id, ft, in_buckets, out_buckets, &bucket_layout, rank));
-    let save_format = if is_v5 {
+    let save_format = if has_pp3 {
         let halfka_elems = in_buckets * 768 * ft;
-        let pp3_elems = PP3_FEATURES * ft;
+        let pp3_elems = extra_feats * ft;
         let psqt_halfka_elems = in_buckets * 768 * out_buckets;
         let mut fmt = vec![head];
         if use_factoriser {
@@ -689,12 +814,12 @@ fn run_training<OB: OutputBuckets<ChessBoard>>() {
     let mut trainer = ValueTrainerBuilder::default()
         .dual_perspective()
         .optimiser(AdamW)
-        .inputs(ChessBucketsMirroredPP3::new(bucket_layout, is_v5))
+        .inputs(ChessBucketsMirroredPP3::new(bucket_layout, has_pp3, is_v6))
         .output_buckets(OB::default())
         .save_format(&save_format)
         .build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
-            if is_v5 {
-                let total_in = 768 * in_buckets + PP3_FEATURES;
+            if has_pp3 {
+                let total_in = 768 * in_buckets + extra_feats;
                 let mut l0 = Affine {
                     weights: builder.new_weights(
                         "l0w",
@@ -981,7 +1106,7 @@ fn run_training<OB: OutputBuckets<ChessBoard>>() {
         });
 
     // Keep merged FT weights inside the quantised range ([-0.99, 0.99] for i8).
-    if is_v5 {
+    if has_pp3 {
         trainer.optimiser.set_params_for_weight(
             "l0w",
             AdamWParams { decay: l0w_decay, max_weight: 0.99, min_weight: -0.99, ..Default::default() },
