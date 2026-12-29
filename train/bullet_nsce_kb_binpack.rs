@@ -19,7 +19,7 @@
 
 use bullet_lib::{
     game::{
-        inputs::{ChessBucketsMirrored, get_num_buckets},
+        inputs::{Chess768, SparseInputType, get_num_buckets},
         outputs::MaterialCount,
     },
     nn::{
@@ -36,13 +36,151 @@ use bullet_lib::{
         loader::sfbinpack::{MoveType, PieceType, SfBinpackLoader, TrainingDataEntry},
     },
 };
+use bulletformat::ChessBoard;
 use std::path::{Path, PathBuf};
 
 const OUTPUT_BUCKETS: usize = 8;
+const PP3_FEATURES: usize = 1536;
 const L2: usize = 16;
 const L2_V3_IN: usize = 30;
 const L3: usize = 32;
 const PSQT_SCALE: i16 = 128;
+
+// Exact PP_3Wide feature tables matching engine/src/nnue_per2.cpp and tools/per2_ref.py.
+const PP3_FWD_IDX: [[i8; 4]; 3] = [
+    [-1, 1, 4, -1],
+    [-1, 2, 5, 7],
+    [0, 3, 6, -1],
+];
+const PP3_OPP_IDX: [[i8; 7]; 3] = [
+    [-1, 1, 4, 7, 9, 12, -1],
+    [0, 2, 5, -1, 10, 13, 15],
+    [-1, 3, 6, 8, 11, 14, -1],
+];
+
+fn pp3_same_feat(base_off: usize, sq1: usize, sq2: usize) -> Option<usize> {
+    let (a, b) = if sq1 < sq2 { (sq1, sq2) } else { (sq2, sq1) };
+    let df = (b & 7) as i32 - (a & 7) as i32;
+    let dr = (b >> 3) as i32 - (a >> 3) as i32;
+    if !(-1..=1).contains(&df) || !(0..=3).contains(&dr) {
+        return None;
+    }
+    let idx = PP3_FWD_IDX[(df + 1) as usize][dr as usize];
+    if idx >= 0 { Some(base_off + (a - 8) * 8 + idx as usize) } else { None }
+}
+
+fn pp3_opp_feat(own_sq: usize, opp_sq: usize) -> Option<usize> {
+    let df = (opp_sq & 7) as i32 - (own_sq & 7) as i32;
+    let dr = (opp_sq >> 3) as i32 - (own_sq >> 3) as i32;
+    if !(-1..=1).contains(&df) || !(-3..=3).contains(&dr) {
+        return None;
+    }
+    let idx = PP3_OPP_IDX[(df + 1) as usize][(dr + 3) as usize];
+    if idx >= 0 { Some(768 + (own_sq - 8) * 16 + idx as usize) } else { None }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChessBucketsMirroredPP3 {
+    buckets: [usize; 64],
+    num_buckets: usize,
+    use_pp3: bool,
+}
+
+impl ChessBucketsMirroredPP3 {
+    fn new(layout_32: [usize; 32], use_pp3: bool) -> Self {
+        let num_buckets = get_num_buckets(&layout_32);
+        let mut expanded = [0; 64];
+        for (idx, elem) in expanded.iter_mut().enumerate() {
+            *elem = layout_32[(idx / 8) * 4 + [0, 1, 2, 3, 3, 2, 1, 0][idx % 8]];
+        }
+        Self { buckets: expanded, num_buckets, use_pp3 }
+    }
+}
+
+impl SparseInputType for ChessBucketsMirroredPP3 {
+    type RequiredDataType = ChessBoard;
+
+    fn num_inputs(&self) -> usize {
+        768 * self.num_buckets + if self.use_pp3 { PP3_FEATURES } else { 0 }
+    }
+
+    fn max_active(&self) -> usize {
+        if self.use_pp3 { 96 } else { 32 }
+    }
+
+    fn map_features<F: FnMut(usize, usize)>(&self, pos: &Self::RequiredDataType, mut f: F) {
+        let get = |ksq: u8| (if ksq % 8 > 3 { 7usize } else { 0usize }, 768 * self.buckets[usize::from(ksq)]);
+        let (stm_flip, stm_bucket) = get(pos.our_ksq());
+        let (ntm_flip, ntm_bucket) = get(pos.opp_ksq());
+        if !self.use_pp3 {
+            Chess768.map_features(pos, |stm, ntm| f(stm_bucket + (stm ^ stm_flip), ntm_bucket + (ntm ^ ntm_flip)));
+            return;
+        }
+        let mut own_pawns = [0usize; 16];
+        let mut opp_pawns = [0usize; 16];
+        let mut n_own = 0usize;
+        let mut n_opp = 0usize;
+
+        Chess768.map_features(pos, |stm, ntm| {
+            if stm < 64 && n_own < 16 {
+                own_pawns[n_own] = stm;
+                n_own += 1;
+            } else if (384..448).contains(&stm) && n_opp < 16 {
+                opp_pawns[n_opp] = stm - 384;
+                n_opp += 1;
+            }
+            f(stm_bucket + (stm ^ stm_flip), ntm_bucket + (ntm ^ ntm_flip));
+        });
+
+        let pp3_base = 768 * self.num_buckets;
+        for i in 0..n_own {
+            let a = own_pawns[i];
+            for j in (i + 1)..n_own {
+                let b = own_pawns[j];
+                if let Some(sf) = pp3_same_feat(0, a ^ stm_flip, b ^ stm_flip) {
+                    let nf = pp3_same_feat(384, (a ^ 56) ^ ntm_flip, (b ^ 56) ^ ntm_flip).unwrap();
+                    f(pp3_base + sf, pp3_base + nf);
+                }
+            }
+        }
+        for i in 0..n_opp {
+            let a = opp_pawns[i];
+            for j in (i + 1)..n_opp {
+                let b = opp_pawns[j];
+                if let Some(sf) = pp3_same_feat(384, a ^ stm_flip, b ^ stm_flip) {
+                    let nf = pp3_same_feat(0, (a ^ 56) ^ ntm_flip, (b ^ 56) ^ ntm_flip).unwrap();
+                    f(pp3_base + sf, pp3_base + nf);
+                }
+            }
+        }
+        for i in 0..n_own {
+            let a = own_pawns[i];
+            for j in 0..n_opp {
+                let b = opp_pawns[j];
+                if let Some(sf) = pp3_opp_feat(a ^ stm_flip, b ^ stm_flip) {
+                    let nf = pp3_opp_feat((b ^ 56) ^ ntm_flip, (a ^ 56) ^ ntm_flip).unwrap();
+                    f(pp3_base + sf, pp3_base + nf);
+                }
+            }
+        }
+    }
+
+    fn shorthand(&self) -> String {
+        if self.use_pp3 {
+            format!("768x{}hm+pp3", self.num_buckets)
+        } else {
+            format!("768x{}hm", self.num_buckets)
+        }
+    }
+
+    fn description(&self) -> String {
+        if self.use_pp3 {
+            "King-bucketed mirrored HalfKA + 1536 PP_3Wide pawn pairs".to_string()
+        } else {
+            "Horizontally mirrored, king bucketed psqt chess inputs".to_string()
+        }
+    }
+}
 
 /// Rank-major, files a–d (files e–h are mirrored onto them).
 #[rustfmt::skip]
@@ -232,7 +370,9 @@ fn latest_checkpoint(dir: &Path) -> Option<(usize, PathBuf)> {
 }
 
 fn header(w0_bits: usize, arch: i32, ft: usize, in_buckets: usize, layout: &[usize; 32], rank: usize) -> Vec<u8> {
-    let magic: &[u8] = if arch == 3 {
+    let magic: &[u8] = if arch == 4 {
+        b"NSCEQB05"
+    } else if arch == 3 {
         b"NSCEQB04"
     } else if arch == 2 {
         b"NSCEQB03"
@@ -262,14 +402,16 @@ fn main() {
         "layered" => 1,
         "layered_v3" => 2,
         "layered_v4" => 3,
+        "layered_v5" => 4,
         other => {
-            eprintln!("NSCE_ARCH={other}: use layered, layered_v3, layered_v4 or simple");
+            eprintln!("NSCE_ARCH={other}: use layered, layered_v3, layered_v4, layered_v5 or simple");
             std::process::exit(1);
         }
     };
-    let layered = arch_id == 1 || arch_id == 2 || arch_id == 3;
+    let layered = arch_id >= 1;
     let is_v3 = arch_id == 2;
     let is_v4 = arch_id == 3;
+    let is_v5 = arch_id == 4;
     let rank = env_usize("NSCE_RANK", 32);
     if is_v4 && (rank == 0 || rank > 128) {
         eprintln!("NSCE_RANK={rank}: layered_v4 requires 1..=128");
@@ -345,7 +487,76 @@ fn main() {
         SavedFormat::id("l0w").round().quantise::<i16>(255)
     };
     let head = SavedFormat::custom(header(w0_bits, arch_id, ft, in_buckets, &bucket_layout, rank));
-    let save_format = if is_v4 {
+    let save_format = if is_v5 {
+        let halfka_elems = in_buckets * 768 * ft;
+        let pp3_elems = PP3_FEATURES * ft;
+        let psqt_halfka_elems = in_buckets * 768 * OUTPUT_BUCKETS;
+        let mut fmt = vec![head];
+        if use_factoriser {
+            fmt.push(
+                SavedFormat::id("l0w")
+                    .transform(move |_, _| vec![0.0f32; 768 * ft])
+                    .round()
+                    .quantise::<i8>(127),
+            );
+            fmt.push(
+                SavedFormat::id("l0w")
+                    .transform(move |_, w| w[..halfka_elems].iter().map(|&a| a.clamp(-1.0, 1.0)).collect())
+                    .round()
+                    .quantise::<i8>(127),
+            );
+        } else {
+            fmt.push(
+                SavedFormat::id("l0w")
+                    .transform(move |_, w| w[..halfka_elems].iter().map(|&a| a.clamp(-1.0, 1.0)).collect())
+                    .round()
+                    .quantise::<i8>(127),
+            );
+        }
+        fmt.push(
+            SavedFormat::id("l0w")
+                .transform(move |_, w| w[halfka_elems..halfka_elems + pp3_elems].iter().map(|&a| a.clamp(-1.0, 1.0)).collect())
+                .round()
+                .quantise::<i8>(127),
+        );
+        fmt.push(SavedFormat::id("l0b").round().quantise::<i16>(qa));
+        if use_factoriser {
+            fmt.push(
+                SavedFormat::id("psqt")
+                    .transform(move |_, _| vec![0.0f32; 768 * OUTPUT_BUCKETS])
+                    .round()
+                    .quantise::<i16>(PSQT_SCALE),
+            );
+            fmt.push(
+                SavedFormat::id("psqt")
+                    .transform(move |_, w| w[..psqt_halfka_elems].to_vec())
+                    .round()
+                    .quantise::<i16>(PSQT_SCALE),
+            );
+        } else {
+            fmt.push(
+                SavedFormat::id("psqt")
+                    .transform(move |_, w| w[..psqt_halfka_elems].to_vec())
+                    .round()
+                    .quantise::<i16>(PSQT_SCALE),
+            );
+        }
+        fmt.push(
+            SavedFormat::id("psqt")
+                .transform(move |_, w| w[psqt_halfka_elems..].to_vec())
+                .round()
+                .quantise::<i16>(PSQT_SCALE),
+        );
+        fmt.extend([
+            SavedFormat::id("l1w").transpose().round().quantise::<i8>(64),
+            SavedFormat::id("l1b"),
+            SavedFormat::id("l2w").transpose(),
+            SavedFormat::id("l2b"),
+            SavedFormat::id("l3w").transpose(),
+            SavedFormat::id("l3b"),
+        ]);
+        fmt
+    } else if is_v4 {
         vec![
             head,
             SavedFormat::id("l0f")
@@ -430,10 +641,78 @@ fn main() {
     let mut trainer = ValueTrainerBuilder::default()
         .dual_perspective()
         .optimiser(AdamW)
-        .inputs(ChessBucketsMirrored::new(bucket_layout))
+        .inputs(ChessBucketsMirroredPP3::new(bucket_layout, is_v5))
         .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         .save_format(&save_format)
         .build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
+            if is_v5 {
+                let total_in = 768 * in_buckets + PP3_FEATURES;
+                let mut l0 = Affine {
+                    weights: builder.new_weights(
+                        "l0w",
+                        (ft, total_in),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / 32.0_f32).sqrt() },
+                    ),
+                    bias: builder.new_weights(
+                        "l0b",
+                        (ft, 1),
+                        InitSettings::Normal { mean: l0_bias_init, stdev: 0.02 },
+                    ),
+                };
+                if qat {
+                    l0.weights = l0.weights.faux_quantise(qa as f32, true);
+                    l0.bias = l0.bias.faux_quantise(qa as f32, true);
+                }
+                let psqt = builder.new_weights("psqt", Shape::new(OUTPUT_BUCKETS, total_in), InitSettings::Zeroed);
+                let psqt_out = (psqt.matmul(stm_inputs) - psqt.matmul(ntm_inputs)).select(output_buckets);
+                let l1_weights = builder.new_weights(
+                    "l1w",
+                    (OUTPUT_BUCKETS * L2, ft),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / ft as f32).sqrt() / l1_std_div },
+                );
+                let l1 = Affine {
+                    weights: if qat { l1_weights.faux_quantise(64.0, true) } else { l1_weights },
+                    bias: builder.new_weights(
+                        "l1b",
+                        (OUTPUT_BUCKETS * L2, 1),
+                        InitSettings::Normal { mean: l1_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l2 = Affine {
+                    weights: builder.new_weights(
+                        "l2w",
+                        (OUTPUT_BUCKETS * L3, L2_V3_IN),
+                        InitSettings::Normal { mean: 0.0, stdev: (2.0 / L2_V3_IN as f32).sqrt() / l2_std_div },
+                    ),
+                    bias: builder.new_weights(
+                        "l2b",
+                        (OUTPUT_BUCKETS * L3, 1),
+                        InitSettings::Normal { mean: l2_bias_init, stdev: 0.05 },
+                    ),
+                };
+                let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
+                let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
+                let stm = half(stm_inputs, 0, ft / 2) * half(stm_inputs, ft / 2, ft);
+                let ntm = half(ntm_inputs, 0, ft / 2) * half(ntm_inputs, ft / 2, ft);
+                let l0_out = stm.concat(ntm);
+                let l0_out = if qat { l0_out.faux_quantise(qa as f32, true) } else { l0_out };
+                let l1_out = l1.forward(l0_out).select(output_buckets);
+                let core = l1_out.slice_rows(0, 15);
+                let skip = l1_out.slice_rows(15, 16);
+                let h1 = core.screlu().concat(core.crelu());
+                let h2 = l2.forward(h1).select(output_buckets).screlu();
+                let out = l3.forward(h2).select(output_buckets) + skip + psqt_out;
+                let mut loss = if (loss_power - 2.0).abs() < 1e-4 {
+                    out.sigmoid().squared_error(targets)
+                } else {
+                    out.sigmoid().power_error(targets, loss_power)
+                };
+                if sparsity_loss > 0.0 {
+                    let l0_norm = l0_out.reduce_sum_rows() / (ft as f32);
+                    loss = loss + sparsity_loss * l0_norm;
+                }
+                return (out, loss);
+            }
             if is_v4 {
                 let l0f = builder.new_weights(
                     "l0f",
@@ -654,7 +933,16 @@ fn main() {
         });
 
     // Keep merged FT weights inside the quantised range ([-0.99, 0.99] for i8).
-    if is_v4 {
+    if is_v5 {
+        trainer.optimiser.set_params_for_weight(
+            "l0w",
+            AdamWParams { decay: l0w_decay, max_weight: 0.99, min_weight: -0.99, ..Default::default() },
+        );
+        trainer.optimiser.set_params_for_weight(
+            "psqt",
+            AdamWParams { max_weight: 10.0, min_weight: -10.0, ..Default::default() },
+        );
+    } else if is_v4 {
         let u_clip = env_f32("NSCE_V4_U_CLIP", 0.14);
         let v_clip = env_f32("NSCE_V4_V_CLIP", 0.16);
         let uv_decay = env_f32("NSCE_V4_UV_DECAY", 0.02);

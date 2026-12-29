@@ -51,6 +51,7 @@ struct NnueNet {
   static constexpr int kPer1MaxFt = 1024;
   static constexpr int kPer2MaxFt = kPer1Acc;
   static constexpr int kPer2MaxInBuckets = 32;
+  static constexpr int kPer2PP3Features = 1536;
   static constexpr int kPer2L2 = 16;
   static constexpr int kPer2L2V3In = 30;  // 15 SCReLU + 15 CReLU (l1[15] is linear skip)
   static constexpr int kPer2L3 = 32;
@@ -112,14 +113,17 @@ struct NnueNet {
   bool per2_layered = false;
   bool per2_v3 = false;
   bool per2_has_psqt = false;
+  bool per2_has_pp3 = false;
   bool per2_i8 = false;
   int per2_in_buckets = 1;
   int per2_pair_shift = 0;
   std::array<uint8_t, 32> per2_layout{};   // as stored: rank-major, files a–d
   std::array<uint8_t, 64> per2_bucket{};   // expanded to every king square
   std::vector<int16_t> per2_w0{};          // v1: [in_buckets * 768][ft] int16
-  std::vector<int8_t> per2_w0_i8{};        // v2/v3: [in_buckets * 768][ft] int8
-  std::vector<int16_t> per2_psqt{};        // v3: [in_buckets * 768][8] int16 (scale kPer2PsqtScale)
+  std::vector<int8_t> per2_w0_i8{};        // v2/v3/v4/v5: [in_buckets * 768][ft] int8
+  std::vector<int8_t> per2_pp3_w0{};       // v5: [kPer2PP3Features][ft] int8 (PP_3Wide pawn pairs)
+  std::vector<int16_t> per2_pp3_psqt{};    // v5: [kPer2PP3Features][8] int16
+  std::vector<int16_t> per2_psqt{};        // v3/v4/v5: [in_buckets * 768][8] int16 (scale kPer2PsqtScale)
   // Layered head. l1w is regrouped for the sparse kernel:
   // [out bucket][ft / 4 input chunks][kPer2L2 outputs][4 inputs].
   std::vector<int8_t> per2_l1w{};
@@ -156,6 +160,7 @@ struct NnueAccumulator {
   alignas(32) std::array<std::array<int32_t, 8>, 2> psqt{};
   std::array<uint8_t, 2> king_bucket{};
   std::array<uint8_t, 2> mirror{};
+  std::array<Bitboard, 2> pawns{};
   uint8_t piece_count = 0;
   mutable std::array<int16_t, NnueNet::kThreatDim> threats{};
   mutable uint8_t threats_stm = WHITE;

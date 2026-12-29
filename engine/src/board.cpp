@@ -557,6 +557,8 @@ void Position::do_move(Move m, StateInfo& st) {
     if (nnue_->uses_per2()) {
       cur.acc.king_bucket = prev.acc.king_bucket;
       cur.acc.mirror = prev.acc.mirror;
+      cur.acc.pawns[WHITE] = pieces(WHITE, PAWN);
+      cur.acc.pawns[BLACK] = pieces(BLACK, PAWN);
       if (type_of(pc) == KING) {
         const int oriented = us == WHITE ? static_cast<int>(to) : (static_cast<int>(to) ^ 56);
         const uint8_t nb = nnue_->net().per2_bucket[oriented];

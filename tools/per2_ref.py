@@ -31,7 +31,63 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-from pack_nsceper2 import FEATURES, L2, L2_V3_IN, L3, PSQT_SCALE, read_shape, reconstruct_v4_w0  # noqa: E402
+from pack_nsceper2 import FEATURES, L2, L2_V3_IN, L3, PP3_FEATURES, PSQT_SCALE, read_shape, reconstruct_v4_w0  # noqa: E402
+
+PP3_FWD = {
+    (1, 0): 0,
+    (-1, 1): 1,
+    (0, 1): 2,
+    (1, 1): 3,
+    (-1, 2): 4,
+    (0, 2): 5,
+    (1, 2): 6,
+    (0, 3): 7,
+}
+PP3_OPP = {
+    (0, -3): 0,
+    (-1, -2): 1, (0, -2): 2, (1, -2): 3,
+    (-1, -1): 4, (0, -1): 5, (1, -1): 6,
+    (-1, 0): 7, (1, 0): 8,
+    (-1, 1): 9, (0, 1): 10, (1, 1): 11,
+    (-1, 2): 12, (0, 2): 13, (1, 2): 14,
+    (0, 3): 15,
+}
+
+
+def pp3_features(fen: str) -> tuple[list[int], list[int]]:
+    pieces, stm = parse_fen(fen)
+    rel = (lambda s: s) if stm == 0 else (lambda s: s ^ 56)
+    ksq = next(rel(s) for c, pt, s in pieces if pt == 5 and c == stm)
+    opp_ksq = next(rel(s) for c, pt, s in pieces if pt == 5 and c != stm) ^ 56
+    stm_flip = 7 if ksq % 8 > 3 else 0
+    ntm_flip = 7 if opp_ksq % 8 > 3 else 0
+
+    def extract(own_sq_list: list[int], opp_sq_list: list[int]) -> list[int]:
+        feats: list[int] = []
+        own_s = sorted(own_sq_list)
+        opp_s = sorted(opp_sq_list)
+        for i, a in enumerate(own_s):
+            for b in own_s[i + 1 :]:
+                idx = PP3_FWD.get(((b & 7) - (a & 7), (b >> 3) - (a >> 3)))
+                if idx is not None:
+                    feats.append((a - 8) * 8 + idx)
+        for i, a in enumerate(opp_s):
+            for b in opp_s[i + 1 :]:
+                idx = PP3_FWD.get(((b & 7) - (a & 7), (b >> 3) - (a >> 3)))
+                if idx is not None:
+                    feats.append(384 + (a - 8) * 8 + idx)
+        for a in own_s:
+            for b in opp_s:
+                idx = PP3_OPP.get(((b & 7) - (a & 7), (b >> 3) - (a >> 3)))
+                if idx is not None:
+                    feats.append(768 + (a - 8) * 16 + idx)
+        return feats
+
+    s_own = [rel(sq) ^ stm_flip for c, pt, sq in pieces if pt == 0 and c == stm]
+    s_opp = [rel(sq) ^ stm_flip for c, pt, sq in pieces if pt == 0 and c != stm]
+    n_own = [(rel(sq) ^ 56) ^ ntm_flip for c, pt, sq in pieces if pt == 0 and c != stm]
+    n_opp = [(rel(sq) ^ 56) ^ ntm_flip for c, pt, sq in pieces if pt == 0 and c == stm]
+    return extract(s_own, s_opp), extract(n_own, n_opp)
 
 PIECES = "PNBRQKpnbrqk"
 FOLD = (0, 1, 2, 3, 3, 2, 1, 0)
@@ -100,26 +156,34 @@ class Per2Net:
             self.w0 = reconstruct_v4_w0(
                 blocks["w0_base"], blocks["w0_u"], blocks["w0_v"], s.in_buckets, ft, s.rank, s.uv_mul
             )
-        elif s.arch == 2 and s.in_buckets > 1:
+        elif s.arch in (2, 4) and s.in_buckets > 1:
             base = np.frombuffer(blocks["w0_base"], "i1").reshape(FEATURES, ft).astype(np.int64)
             delta = np.frombuffer(blocks["w0_delta"], "i1").reshape(s.in_buckets, FEATURES, ft).astype(np.int64)
             self.w0 = np.clip(base[None, :, :] + delta, -127, 127).reshape(s.in_buckets * FEATURES, ft)
         else:
             self.w0 = np.frombuffer(blocks["w0"], w0_dtype).reshape(s.in_buckets * FEATURES, ft).astype(np.int64)
+        self.w0_pp3 = (
+            np.frombuffer(blocks["w0_pp3"], "i1").reshape(PP3_FEATURES, ft).astype(np.int64)
+            if s.arch == 4
+            else None
+        )
         self.b0 = np.frombuffer(blocks["b0"], "<i2").astype(np.int64)
         self.psqt = None
-        if s.arch in (2, 3):
+        self.psqt_pp3 = None
+        if s.arch in (2, 3, 4):
             if s.arch == 3 or s.in_buckets > 1:
                 pb = np.frombuffer(blocks["psqt_base"], "<i2").reshape(FEATURES, ob).astype(np.int64)
                 pd = np.frombuffer(blocks["psqt_delta"], "<i2").reshape(s.in_buckets, FEATURES, ob).astype(np.int64)
                 self.psqt = np.clip(pb[None, :, :] + pd, -32768, 32767).reshape(s.in_buckets * FEATURES, ob)
             else:
                 self.psqt = np.frombuffer(blocks["psqt"], "<i2").reshape(FEATURES, ob).astype(np.int64)
+            if s.arch == 4:
+                self.psqt_pp3 = np.frombuffer(blocks["psqt_pp3"], "<i2").reshape(PP3_FEATURES, ob).astype(np.int64)
         if s.arch == 0:
             self.w1 = np.frombuffer(blocks["w1"], "<i2").reshape(ob, 2 * ft).astype(np.int64)
             self.b1 = np.frombuffer(blocks["b1"], "<i4").astype(np.int64)
         else:
-            l2_in = L2_V3_IN if s.arch in (2, 3) else L2
+            l2_in = L2_V3_IN if s.arch in (2, 3, 4) else L2
             self.l1w = np.frombuffer(blocks["l1w"], "i1").reshape(ob, L2, ft).astype(np.int64)
             self.l1b = np.frombuffer(blocks["l1b"], "<f4").reshape(ob, L2)
             # [bucket][output][input] -> [bucket][input][output], the engine's loop order
@@ -134,7 +198,15 @@ class Per2Net:
     def _accs(self, fen: str) -> tuple[np.ndarray, np.ndarray, int, list[int], list[int]]:
         s_feats, n_feats, n = bullet_features(fen, self.shape.layout)
         wrap = lambda a: ((a + 32768) % 65536) - 32768  # noqa: E731  int16 wrap, as the engine
-        return wrap(self.b0 + self.w0[s_feats].sum(0)), wrap(self.b0 + self.w0[n_feats].sum(0)), n, s_feats, n_feats
+        us = self.b0 + self.w0[s_feats].sum(0)
+        them = self.b0 + self.w0[n_feats].sum(0)
+        if self.w0_pp3 is not None:
+            s_pp3, n_pp3 = pp3_features(fen)
+            if s_pp3:
+                us = us + self.w0_pp3[s_pp3].sum(0)
+            if n_pp3:
+                them = them + self.w0_pp3[n_pp3].sum(0)
+        return wrap(us), wrap(them), n, s_feats, n_feats
 
     def _bucket(self, pieces: int) -> int:
         return (min(max(pieces, 2), 32) - 2) // 4 if self.shape.out_buckets > 1 else 0
@@ -156,7 +228,7 @@ class Per2Net:
             ]
         )
         l1 = (self.l1w[b] * act).sum(1)  # exact int64
-        if self.shape.arch in (2, 3):
+        if self.shape.arch in (2, 3, 4):
             raw_l1 = l1.astype(f32) * self.dequant + self.l1b[b]
             core = np.clip(raw_l1[:15], f32(0), f32(1))
             h1 = np.concatenate([core * core, core])
@@ -177,6 +249,11 @@ class Per2Net:
             out = f32(out + f32(self.l3w[b][k] * h2[k]))
         if self.psqt is not None:
             p_diff = int(self.psqt[s_feats, b].sum() - self.psqt[n_feats, b].sum())
+            if self.psqt_pp3 is not None:
+                s_pp3, n_pp3 = pp3_features(fen)
+                p_diff += int(self.psqt_pp3[s_pp3, b].sum() if s_pp3 else 0) - int(
+                    self.psqt_pp3[n_pp3, b].sum() if n_pp3 else 0
+                )
             out = f32(out + f32(f32(p_diff) * f32(1.0 / PSQT_SCALE)))
         return int(f32(out * f32(self.scale)))
 
@@ -192,7 +269,7 @@ class Per2Net:
             [np.clip(a[:half] / qa, 0.0, 1.0) * np.clip(a[half:] / qa, 0.0, 1.0) for a in (us, them)]
         )
         raw_l1 = (self.l1w[b] / qb) @ act + self.l1b[b].astype(np.float64)
-        if self.shape.arch in (2, 3):
+        if self.shape.arch in (2, 3, 4):
             core = np.clip(raw_l1[:15], 0.0, 1.0)
             h1 = np.concatenate([core * core, core])
             skip = float(raw_l1[15])
@@ -288,7 +365,7 @@ def main() -> int:
     summary = {
         "net": str(args.net),
         "engine": str(args.engine),
-        "arch": {0: "simple", 1: "layered", 2: "layered_v3", 3: "layered_v4"}[net.shape.arch],
+        "arch": {0: "simple", 1: "layered", 2: "layered_v3", 3: "layered_v4", 4: "layered_v5"}[net.shape.arch],
         "ft": net.shape.ft,
         "in_buckets": net.shape.in_buckets,
         "n": n_ok,
