@@ -1490,7 +1490,7 @@ int Search::search(Position& pos, SearchWorker& w, SearchStack* ss, int depth, i
       if (m == killer0 || m == killer1 || m == counter) r -= tune_.lmr_killer;
       ss->stat_score = quiet ? hist - tune_.lmr_hist_offset : hist;
       const int lhd = std::max(1, tune_.lmr_hist_div);
-      r -= (lhd == 14951) ? (ss->stat_score * 1024 / 14951) : (ss->stat_score * 1024 / lhd);
+      r -= (lhd == 14434) ? (ss->stat_score * 1024 / 14434) : (ss->stat_score * 1024 / lhd);
       if (controller_on) {
         const int see_sign = quiet ? 0 : 1;
         r += 1024 * controller_->reduction_delta(depth, move_count, ss->static_eval, alpha, beta, quiet, 0, hist,

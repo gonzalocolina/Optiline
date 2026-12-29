@@ -63,6 +63,9 @@ def main() -> int:
     ap.add_argument("--pairs", type=int, default=2, help="game pairs per perturbation")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--nodes", type=int, default=32000)
+    ap.add_argument("--st", type=float, default=0.0, help="fixed seconds per move (overrides --nodes)")
+    ap.add_argument("--tc", default="", help="time control e.g. 2+0.02 (overrides --nodes)")
+    ap.add_argument("--hash", type=int, default=16)
     ap.add_argument("--r-end", type=float, default=0.003)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", required=True)
@@ -120,8 +123,14 @@ def main() -> int:
                 minus = {n: int(clamp(p, round(p["value"] - ck[n] * delta[n]))) for n, p in params.items()}
 
             def side(name: str, values: dict[str, int]) -> list[str]:
-                cmd = ["-engine", f"cmd={engine}", f"name={name}", f"dir={ROOT}", f"nodes={args.nodes}", "tc=inf",
-                       "option.Hash=16", "option.Threads=1", f"option.EvalFile={args.eval_file}",
+                if args.tc:
+                    limit = [f"tc={args.tc}"]
+                elif args.st > 0:
+                    limit = [f"st={args.st}", "timemargin=200"]
+                else:
+                    limit = [f"nodes={args.nodes}", "tc=inf"]
+                cmd = ["-engine", f"cmd={engine}", f"name={name}", f"dir={ROOT}"] + limit + [
+                       f"option.Hash={args.hash}", "option.Threads=1", f"option.EvalFile={args.eval_file}",
                        f"option.UseExtras={args.use_extras}"]
                 return cmd + [f"option.{n}={v}" for n, v in values.items()]
 
