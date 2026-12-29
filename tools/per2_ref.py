@@ -208,12 +208,21 @@ class Per2Net:
                 them = them + self.w0_pp3[n_pp3].sum(0)
         return wrap(us), wrap(them), n, s_feats, n_feats
 
-    def _bucket(self, pieces: int) -> int:
-        return (min(max(pieces, 2), 32) - 2) // 4 if self.shape.out_buckets > 1 else 0
+    def _bucket(self, fen: str, pieces: int) -> int:
+        if self.shape.out_buckets <= 1:
+            return 0
+        mat_b = (min(max(pieces, 2), 32) - 2) // 4
+        if self.shape.out_buckets == 8:
+            return mat_b
+        pcs, _ = parse_fen(fen)
+        has_q = 1 if any(pt == 4 for _, pt, _ in pcs) else 0
+        n_pawns = sum(1 for _, pt, _ in pcs if pt == 0)
+        pawns_hi = 1 if n_pawns >= 10 else 0
+        return mat_b * 4 + has_q * 2 + pawns_hi
 
     def eval_int(self, fen: str) -> int:
         us, them, n, s_feats, n_feats = self._accs(fen)
-        b = self._bucket(n)
+        b = self._bucket(fen, n)
         qa, qb, ft = self.qa, self.qb, self.shape.ft
         if self.shape.arch == 0:
             x = np.clip(np.concatenate([us, them]), 0, qa)
@@ -259,7 +268,7 @@ class Per2Net:
 
     def eval_float(self, fen: str) -> float:
         us, them, n, s_feats, n_feats = self._accs(fen)
-        b = self._bucket(n)
+        b = self._bucket(fen, n)
         qa, qb, ft = self.qa, self.qb, self.shape.ft
         if self.shape.arch == 0:
             x = np.clip(np.concatenate([us, them]) / qa, 0.0, 1.0)

@@ -128,10 +128,12 @@ class Shape:
             raise ValueError("layout needs 32 non-negative entries")
         if sorted(set(self.layout)) != list(range(self.in_buckets)):
             raise ValueError(f"layout {self.layout} skips a bucket")
-        if self.out_buckets not in (1, 8):
-            raise ValueError(f"out_buckets {self.out_buckets}: 1 or 8")
-        if self.arch in (2, 3, 4) and self.out_buckets != 8:
-            raise ValueError("layered_v3/v4/v5 require out_buckets=8")
+        if self.out_buckets not in (1, 8, 32):
+            raise ValueError(f"out_buckets {self.out_buckets}: 1, 8, or 32")
+        if self.arch in (0, 1) and self.out_buckets == 32:
+            raise ValueError("out_buckets=32 requires layered_v3/v4/v5")
+        if self.arch in (2, 3, 4) and self.out_buckets not in (8, 32):
+            raise ValueError("layered_v3/v4/v5 require out_buckets in (8, 32)")
 
     def blocks(self) -> list[tuple[str, int]]:
         """(name, bytes) after the header, in file order."""

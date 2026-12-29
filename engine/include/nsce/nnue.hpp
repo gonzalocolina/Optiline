@@ -51,6 +51,7 @@ struct NnueNet {
   static constexpr int kPer1MaxFt = 1024;
   static constexpr int kPer2MaxFt = kPer1Acc;
   static constexpr int kPer2MaxInBuckets = 32;
+  static constexpr int kPer2MaxOutBuckets = 32;
   static constexpr int kPer2PP3Features = 1536;
   static constexpr int kPer2L2 = 16;
   static constexpr int kPer2L2V3In = 30;  // 15 SCReLU + 15 CReLU (l1[15] is linear skip)
@@ -149,7 +150,7 @@ struct NnueRefreshCache {
   int ft = 0;
   int slots = 0;
   std::vector<int16_t> acc{};                     // [slot][ft]
-  std::vector<std::array<int32_t, 8>> psqt{};     // [slot][8] (v3 PSQT)
+  std::vector<std::array<int32_t, NnueNet::kPer2MaxOutBuckets>> psqt{};     // [slot][out_buckets] (v3/v4/v5 PSQT)
   std::vector<std::array<Bitboard, 12>> pieces{};  // [slot][piece]
 };
 
@@ -157,11 +158,12 @@ struct NnueAccumulator {
   alignas(32) std::array<int16_t, NnueNet::kHidden> v{};
   alignas(32) std::array<std::array<int16_t, NnueNet::kHidden>, 2> half{};
   alignas(32) std::array<std::array<int16_t, NnueNet::kPer1Acc>, 2> per1{};
-  alignas(32) std::array<std::array<int32_t, 8>, 2> psqt{};
+  alignas(32) std::array<std::array<int32_t, NnueNet::kPer2MaxOutBuckets>, 2> psqt{};
   std::array<uint8_t, 2> king_bucket{};
   std::array<uint8_t, 2> mirror{};
   std::array<Bitboard, 2> pawns{};
   uint8_t piece_count = 0;
+  uint8_t has_queens = 0;
   mutable std::array<int16_t, NnueNet::kThreatDim> threats{};
   mutable uint8_t threats_stm = WHITE;
   mutable bool threats_valid = false;

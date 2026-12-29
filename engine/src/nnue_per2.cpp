@@ -489,13 +489,21 @@ inline void apply_row_lists_i8(int16_t* dst, const int16_t* src, const RowListsI
   }
 }
 
-inline void apply_psqt_lists(int32_t* dst, const int32_t* src, const RowListsI8& rows) {
-  for (int k = 0; k < 8; ++k) {
+inline void apply_psqt_lists(int32_t* dst, const int32_t* src, const RowListsI8& rows, int ob) {
+  for (int k = 0; k < ob; ++k) {
     int32_t v = src[k];
     for (int j = 0; j < rows.n_psqt_sub; ++j) v -= rows.psqt_sub[j][k];
     for (int j = 0; j < rows.n_psqt_add; ++j) v += rows.psqt_add[j][k];
     dst[k] = v;
   }
+}
+
+inline int per2_output_bucket(const NnueAccumulator& acc, int out_buckets) {
+  if (out_buckets <= 1) return 0;
+  const int mat_b = per1_output_bucket(acc.piece_count);
+  if (out_buckets == 8) return mat_b;
+  const int pawns_hi = popcount(acc.pawns[WHITE] | acc.pawns[BLACK]) >= 10 ? 1 : 0;
+  return mat_b * 4 + static_cast<int>(acc.has_queens) * 2 + pawns_hi;
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,8 +1023,11 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   if (version < 3 && arch >= 2) return false;
   if (ft < 64 || ft > NnueNet::kPer2MaxFt || ft % 64 != 0) return false;
   if (in_buckets < 1 || in_buckets > NnueNet::kPer2MaxInBuckets) return false;
-  if (out_buckets != 1 && out_buckets != NnueNet::kPer1Buckets) return false;
-  if ((version >= 3) && out_buckets != NnueNet::kPer1Buckets) return false;
+  if (out_buckets != 1 && out_buckets != NnueNet::kPer1Buckets && out_buckets != NnueNet::kPer2MaxOutBuckets)
+    return false;
+  if (version < 3 && out_buckets == NnueNet::kPer2MaxOutBuckets) return false;
+  if ((version >= 3) && out_buckets != NnueNet::kPer1Buckets && out_buckets != NnueNet::kPer2MaxOutBuckets)
+    return false;
   if (qa <= 0 || qb <= 0 || scale <= 0) return false;
   int max_bucket = 0;
   for (const uint8_t b : layout) max_bucket = std::max<int>(max_bucket, b);
@@ -1063,7 +1074,7 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   const uint64_t psqt_bytes =
       has_v3_head
           ? (psqt_blocks * NnueNet::kFeatures + (is_v5 ? static_cast<uint64_t>(NnueNet::kPer2PP3Features) : 0ULL)) *
-                NnueNet::kPer1Buckets * 2
+                obu * 2
           : 0;
   uint64_t expected_body = sizeof(h) + 32 + (is_v4 ? 12ULL : 0ULL) + w0_bytes + pp3_bytes + ftu * 2 + psqt_bytes;
   expected_body += layered
@@ -1139,7 +1150,7 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
   }
   if (!in.read(next.per1_b0.data(), static_cast<std::size_t>(ft) * 2)) return false;
   if (has_v3_head) {
-    const std::size_t psqt_base_count = static_cast<std::size_t>(NnueNet::kFeatures) * NnueNet::kPer1Buckets;
+    const std::size_t psqt_base_count = static_cast<std::size_t>(NnueNet::kFeatures) * static_cast<std::size_t>(out_buckets);
     const std::size_t psqt_count = static_cast<std::size_t>(in_buckets) * psqt_base_count;
     if (is_v4 || in_buckets > 1) {
       std::vector<int16_t> psqt_base;
@@ -1157,7 +1168,7 @@ bool Nnue::load_per2_bytes(const uint8_t* body, std::size_t body_len) {
       if (!in.read_vec(next.per2_psqt, psqt_count)) return false;
     }
     if (is_v5) {
-      if (!in.read_vec(next.per2_pp3_psqt, static_cast<std::size_t>(NnueNet::kPer2PP3Features) * NnueNet::kPer1Buckets))
+      if (!in.read_vec(next.per2_pp3_psqt, static_cast<std::size_t>(NnueNet::kPer2PP3Features) * static_cast<std::size_t>(out_buckets)))
         return false;
     }
   }
@@ -1227,9 +1238,10 @@ void Nnue::per2_add(NnueAccumulator& acc, Piece pc, Square sq) const {
          w0 + static_cast<std::size_t>(fb) * ft, ft);
   }
   if (net_.per2_has_psqt) {
-    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * 8;
-    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * 8;
-    for (int k = 0; k < 8; ++k) {
+    const int ob = net_.per1_out_buckets;
+    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * ob;
+    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * ob;
+    for (int k = 0; k < ob; ++k) {
       acc.psqt[WHITE][k] += pw[k];
       acc.psqt[BLACK][k] += pb[k];
     }
@@ -1251,9 +1263,10 @@ void Nnue::per2_remove(NnueAccumulator& acc, Piece pc, Square sq) const {
          w0 + static_cast<std::size_t>(fb) * ft, ft);
   }
   if (net_.per2_has_psqt) {
-    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * 8;
-    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * 8;
-    for (int k = 0; k < 8; ++k) {
+    const int ob = net_.per1_out_buckets;
+    const int16_t* pw = net_.per2_psqt.data() + static_cast<std::size_t>(fw) * ob;
+    const int16_t* pb = net_.per2_psqt.data() + static_cast<std::size_t>(fb) * ob;
+    for (int k = 0; k < ob; ++k) {
       acc.psqt[WHITE][k] -= pw[k];
       acc.psqt[BLACK][k] -= pb[k];
     }
@@ -1277,9 +1290,10 @@ void Nnue::per2_king_move(NnueAccumulator& acc, const Position& pos, Piece king,
       add_col(acc.per1[p].data(), net_.per2_w0.data() + f_to, ft);
     }
     if (net_.per2_has_psqt) {
-      const int16_t* pf = net_.per2_psqt.data() + static_cast<std::size_t>(feat_from) * 8;
-      const int16_t* pt = net_.per2_psqt.data() + static_cast<std::size_t>(feat_to) * 8;
-      for (int k = 0; k < 8; ++k) acc.psqt[p][k] += pt[k] - pf[k];
+      const int ob = net_.per1_out_buckets;
+      const int16_t* pf = net_.per2_psqt.data() + static_cast<std::size_t>(feat_from) * ob;
+      const int16_t* pt = net_.per2_psqt.data() + static_cast<std::size_t>(feat_to) * ob;
+      for (int k = 0; k < ob; ++k) acc.psqt[p][k] += pt[k] - pf[k];
     }
   };
   // For the other side this king is an ordinary piece.
@@ -1306,7 +1320,7 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
     cache.acc.resize(static_cast<std::size_t>(slots) * ft);
     for (int s = 0; s < slots; ++s)
       std::copy(net_.per1_b0.begin(), net_.per1_b0.begin() + ft, cache.acc.begin() + static_cast<std::ptrdiff_t>(s) * ft);
-    cache.psqt.assign(slots, std::array<int32_t, 8>{});
+    cache.psqt.assign(slots, std::array<int32_t, NnueNet::kPer2MaxOutBuckets>{});
     cache.pieces.assign(slots, std::array<Bitboard, 12>{});
   }
   const int bucket = acc.king_bucket[perspective];
@@ -1316,6 +1330,7 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
   auto& psqt_entry = cache.psqt[slot];
   auto& seen = cache.pieces[slot];
   if (net_.per2_i8) {
+    const int ob = net_.per1_out_buckets;
     const int8_t* w0 = net_.per2_w0_i8.data();
     const int16_t* psqt = net_.per2_has_psqt ? net_.per2_psqt.data() : nullptr;
     const std::array<Bitboard, 2> prev_pawns = {seen[W_PAWN], seen[B_PAWN]};
@@ -1331,8 +1346,8 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
           const int feat = per2_feature(perspective, bucket, mirror, pc, sq);
           add_col_i8(entry, w0 + static_cast<std::size_t>(feat) * ft, ft);
           if (psqt) {
-            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * 8;
-            for (int k = 0; k < 8; ++k) psqt_entry[k] += pcol[k];
+            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * ob;
+            for (int k = 0; k < ob; ++k) psqt_entry[k] += pcol[k];
           }
         }
         while (removed) {
@@ -1340,8 +1355,8 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
           const int feat = per2_feature(perspective, bucket, mirror, pc, sq);
           sub_col_i8(entry, w0 + static_cast<std::size_t>(feat) * ft, ft);
           if (psqt) {
-            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * 8;
-            for (int k = 0; k < 8; ++k) psqt_entry[k] -= pcol[k];
+            const int16_t* pcol = psqt + static_cast<std::size_t>(feat) * ob;
+            for (int k = 0; k < ob; ++k) psqt_entry[k] -= pcol[k];
           }
         }
       }
@@ -1355,13 +1370,13 @@ void Nnue::per2_refresh_perspective(const Position& pos, NnueAccumulator& acc, C
             perspective, mirror, prev_pawns, curr_pawns,
             [&](int f) {
               sub_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
-              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * 8;
-              for (int k = 0; k < 8; ++k) psqt_entry[k] -= pcol[k];
+              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
+              for (int k = 0; k < ob; ++k) psqt_entry[k] -= pcol[k];
             },
             [&](int f) {
               add_col_i8(entry, pp3 + static_cast<std::size_t>(f) * ft, ft);
-              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * 8;
-              for (int k = 0; k < 8; ++k) psqt_entry[k] += pcol[k];
+              const int16_t* pcol = pp3_psqt + static_cast<std::size_t>(f) * ob;
+              for (int k = 0; k < ob; ++k) psqt_entry[k] += pcol[k];
             });
       }
     }
@@ -1394,6 +1409,7 @@ void Nnue::per2_refresh(const Position& pos, NnueAccumulator& acc) const {
   acc.piece_count = static_cast<uint8_t>(popcount(pos.occupied()));
   acc.pawns[WHITE] = pos.pieces(WHITE, PAWN);
   acc.pawns[BLACK] = pos.pieces(BLACK, PAWN);
+  acc.has_queens = pos.pieces(QUEEN) != 0 ? 1 : 0;
   per2_refresh_perspective(pos, acc, WHITE);
   per2_refresh_perspective(pos, acc, BLACK);
 }
@@ -1437,6 +1453,7 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
     }
 
     if (is_i8) {
+      const int ob = net_.per1_out_buckets;
       const int16_t* psqt = net_.per2_has_psqt ? net_.per2_psqt.data() : nullptr;
       for (int i = anc + 1; i <= ply; ++i) {
         const NnueDirtyPieces& d = stack[i].dirty;
@@ -1447,7 +1464,7 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
         auto feat = [&](Piece pc, Square sq) -> int { return per2_feature(p, bucket, mirror, pc, sq); };
         auto col = [&](int f) -> const int8_t* { return w0_8 + static_cast<std::size_t>(f) * ft; };
         auto pcol = [&](int f) -> const int16_t* {
-          return psqt ? (psqt + static_cast<std::size_t>(f) * 8) : nullptr;
+          return psqt ? (psqt + static_cast<std::size_t>(f) * ob) : nullptr;
         };
         RowListsI8 rows;
         for (int j = 0; j < d.num_sub; ++j) {
@@ -1464,12 +1481,12 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
           const int16_t* pp3_psqt = net_.per2_pp3_psqt.data();
           pp3_emit_diff(
               p, mirror, stack[i - 1].acc.pawns, stack[i].acc.pawns,
-              [&](int f) { rows.push_sub(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * 8); },
-              [&](int f) { rows.push_add(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * 8); });
+              [&](int f) { rows.push_sub(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); },
+              [&](int f) { rows.push_add(pp3 + static_cast<std::size_t>(f) * ft, pp3_psqt + static_cast<std::size_t>(f) * ob); });
         }
         apply_row_lists_i8(dst, src, rows, ft);
         if (psqt) {
-          apply_psqt_lists(stack[i].acc.psqt[p].data(), stack[i - 1].acc.psqt[p].data(), rows);
+          apply_psqt_lists(stack[i].acc.psqt[p].data(), stack[i - 1].acc.psqt[p].data(), rows, ob);
         }
         stack[i].computed[p] = true;
       }
@@ -1502,7 +1519,7 @@ void Nnue::materialize(const Position& pos, std::vector<NnueAccNode>& stack, int
 int Nnue::per2_evaluate(const NnueAccumulator& acc, Color stm) const {
   const int ft = net_.per1_ft;
   const int qa = net_.per1_qa;
-  const int bucket = net_.per1_out_buckets > 1 ? per1_output_bucket(acc.piece_count) : 0;
+  const int bucket = per2_output_bucket(acc, net_.per1_out_buckets);
   if (!net_.per2_layered) {
     const int qb = net_.per1_qb;
     const int16_t* w1 = net_.per1_simple_w1.data() + static_cast<std::size_t>(bucket) * (2 * ft);
